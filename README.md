@@ -530,15 +530,17 @@ What the structure adds on top of markdown pages:
 Limits to know about:
 
 - Generated pages are a one-way view. Edits made to them in Obsidian are not read back; change knowledge through the assistant and run `export_wiki` again (it replaces only the pages it generated and never touches originals or pages you wrote).
-- Search is lexical by default (FTS5 matches words and prefixes, not meaning). Install the optional `semantic` extra (`fastembed` + `sqlite-vec`) to enable local hybrid vector search for synonyms, paraphrases and multilingual queries without external API keys. On the built-in benchmark it lifts recall@3 on synonym, paraphrase and Korean-English queries from 0.40 to 0.96 and raises query latency from p50 4.1 ms to 19.1 ms, about 15 ms more (`uv run python benchmarks/run_benchmark.py --semantic --iterations 10`, median of three runs on 2026-11-28; the 18-core Mac was never idle and its load average stayed between 60 and 95, so an idle machine should come in lower). Otherwise, search with the words the sources use, add your own words as synonyms, and translate when the sources are in another language.
+- Search is lexical by default (FTS5 matches words and prefixes, not meaning). Install the optional `semantic` extra (`fastembed` + `sqlite-vec`) to enable local hybrid vector search for synonyms, paraphrases and multilingual queries without external API keys. On the built-in benchmark it lifts recall@3 on synonym, paraphrase and Korean-English queries from 0.40 to 0.96 and raises query latency from p50 2.4 ms to 13.7 ms, about 11 ms more (`uv run python benchmarks/run_benchmark.py --semantic --iterations 10`, median of three 4-vCPU GitHub Actions runners on 2026-11-28, kept in `benchmarks/baseline.json`). Otherwise, search with the words the sources use, add your own words as synonyms, and translate when the sources are in another language.
 - The default model misses some short Korean compounds ("주문 상태" sits at 0.31 from "Order Status", below unrelated names). Save the phrase once as a synonym (search replies offer the call), or opt into the larger model with `AUTO_ONTOLOGY_EMBEDDING_MODEL=mpnet`:
 
-  | Model | Recall@3 | Negatives | Disk | Load | p50 |
-  |---|---:|---:|---:|---:|---:|
-  | MiniLM-L12 (default) | 0.96 | 1.00 | 252 MB | 0.6 s | 15.5 ms |
-  | mpnet-base | 1.00 | 1.00 | 1127 MB | 0.9 s | 22.8 ms |
+  | Model | Recall@3 | Negatives | `check_answerable` precision | `check_answerable` recall | Disk | Load | p50 |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | MiniLM-L12 (default) | 0.96 | 1.00 | 1.00 | 0.36 | 252 MB | 0.6 s | 15.5 ms |
+  | mpnet-base | 1.00 | 1.00 | 1.00 | 0.43 | 1127 MB | 0.9 s | 22.8 ms |
 
-  `uv run --extra semantic python scripts/check_semantic_recall.py --model mpnet`, one run each on 2026-11-28 with the models already downloaded; the first download of mpnet takes about 100 s.
+  `uv run --extra semantic python scripts/check_semantic_recall.py --model mpnet` and `scripts/check_answerable_precision.py --model mpnet`, one run each on a busy Mac on 2026-11-28 with the models already downloaded, so compare the p50 columns with each other rather than with the runner figure above; the first download of mpnet takes about 100 s. The `check_answerable` columns score 53 Korean phrases one at a time (28 the demo covers, 25 it does not): precision is the share of `covered` answers that name the right Term, recall the share of the 28 it covers. A vector hit covers a phrase only when it clears the larger of the model's floor and the matched name's noise level (its similarity to everyday words such as "weather" or "bread") by a margin per model, 0.30 for MiniLM and 0.40 for mpnet, the smallest that keep precision at 1.0. Without the noise level, short names such as "Tag" covered "재고", "광고" and "주가".
+
+  MiniLM stays the default: at the same precision mpnet covers 2 more of the 28 phrases and finds "주문 상태" in search, for 4.5 times the disk. Pick mpnet when your users write in Korean and the disk is not a concern; either way, missed phrases saved as synonyms match directly.
 - The store indexes passages, not whole originals. What the model did not save as a passage or summary is in the vault but not in `search_text`.
 - Nothing watches your files or the vault. When a document changes, ask the assistant to read it again. Earlier versions of its original stay in the vault until you delete them.
 - It is a single-user store on your machine. Back it up by copying `~/.auto-ontology-mcp`.
@@ -619,7 +621,7 @@ Each step of Auto Ontology maps to one side of that line:
 
 Search is lexical by default: token overlap, trigram similarity and phrase match for Terms and columns, and SQLite FTS5 with bm25 for the text of passages, bodies and sources. With the optional `semantic` extra installed, `search_ontology` and `search_text` become hybrid (`search_mode: "hybrid"`): a local `fastembed` model adds vector matches, fused with the lexical ranking, so synonyms, paraphrases and other languages match without translation and without an external API. The server instructions follow the mode. Lexical: search with the schema's vocabulary, translate non-English phrases and try synonyms. Hybrid: search once in the user's own words. Either way the user's words can be added as synonyms with `update_term(add_synonyms=[...])` for a Term or `column_updates=[{column, add_synonyms}]` for a column, after which they match directly. A search that matches nothing by its own words is remembered: when the next search (the model's translation) hits a Term or column, the reply carries `learn.candidates` with the exact `update_term` call that saves the phrase there.
 
-Not carried over from Auto Ontology: the web UI and REST API, users, groups and RBAC, zones (access scoping), tags and rules, PII detection, JSONB path checks, pgvector embedding search (here only the optional local hybrid search above) and reranking, chart generation, KumoRFM predictions and Apache Ossie interchange (export and import use this project's own YAML format). Added here and not in Auto Ontology: write access over MCP, the personal knowledge store (Auto Ontology ingests databases, not documents), concept pages with typed relations, provenance on records, passages with full-text search, originals kept in Obsidian, the Obsidian export, and returning columns added to modeled tables to the model after a re-scan.
+Not carried over from Auto Ontology: the web UI and REST API, users, groups and RBAC, zones (access scoping), tags and rules, automatic PII detection (PII tags here come from the column patterns you give), JSONB path checks, pgvector embedding search (here only the optional local hybrid search above) and reranking, chart generation, KumoRFM predictions and Apache Ossie interchange (export and import use this project's own YAML format). Added here and not in Auto Ontology: write access over MCP, the personal knowledge store (Auto Ontology ingests databases, not documents), concept pages with typed relations, provenance on records, passages with full-text search, originals kept in Obsidian, the Obsidian export, and returning columns added to modeled tables to the model after a re-scan.
 
 ## Safety
 
@@ -634,6 +636,8 @@ The server writes in exactly one place: `~/.auto-ontology-mcp/knowledge.sqlite`,
 3. **Rollback.** Every transaction is rolled back.
 
 Queries time out after 30 seconds and return at most 500 rows (100 by default).
+
+**Personal data.** Tag the columns that hold it with `pii_columns` on `add_datasource` or `scan_datasource`, `--pii-columns` on the CLI, or `AUTO_ONTOLOGY_PII_COLUMNS` (globs: `email`, `users.phone`, `hr.staff.*`; `!users.nickname` removes a tag). A tagged column is left out of the profiling `SELECT`, gets no samples, range or uniqueness in the store, and `lookup_values`, `validate_sql`'s literal and range probes and `check_answerable`'s value search skip it. Tagging a column that was already profiled clears what was stored. A tag stays until a `!` pattern removes it, and when a table's tags cannot be read, its values are not sampled and every stored profile of it is cleared. `run_sql` still returns what the query selects, and join checks count matching keys without returning them.
 
 Over HTTP, a token is required to reach the server from anywhere but localhost: without one, requests addressed to any other host are refused as DNS-rebinding protection, which also means a tunnel will not work until you set `--token`.
 
@@ -653,6 +657,7 @@ Over HTTP, a token is required to reach the server from anywhere but localhost: 
 | `AUTO_ONTOLOGY_MAX_ROWS` | `500` | Upper bound on rows `run_sql` returns |
 | `AUTO_ONTOLOGY_QUERY_TIMEOUT_S` | `30` | Per-query timeout in seconds |
 | `AUTO_ONTOLOGY_SCAN_TABLES` | unset | Default table filter for scans, comma-separated globs (`SALES_*,HR.EMP*,!*_LOG`). Unset: every table. See [Large schemas](#large-schemas) |
+| `AUTO_ONTOLOGY_PII_COLUMNS` | unset | Columns holding personal data on every datasource, comma-separated globs (`email,users.phone,!users.nickname`). Their values are never sampled, stored or probed. See [Safety](#safety) |
 | `AUTO_ONTOLOGY_ORACLE_CLIENT_LIB` | unset | Oracle thick mode (for native network encryption): Instant Client directory, or `1` for the client on the library path. Unset: thin mode. Both need Oracle 12.1+ |
 | `AUTO_ONTOLOGY_PROFILE_ROWS` | `1000` | Rows sampled per table while profiling |
 | `AUTO_ONTOLOGY_SCAN_WORKERS` | `1` | Tables a scan reads and profiles at once. 1 keeps the scan serial; 2 to 4 make a scan of a network database faster, at the same number of connections to it |
@@ -660,7 +665,7 @@ Over HTTP, a token is required to reach the server from anywhere but localhost: 
 | `AUTO_ONTOLOGY_TOOLSETS` | `all` | Tool groups to expose, comma-separated: `answer` (always on), `model`, `knowledge`, `share` |
 | `AUTO_ONTOLOGY_SEMANTIC` | `auto` | Optional local hybrid search (`fastembed` + `sqlite-vec`): `auto` enables when installed, `0` disables |
 | `AUTO_ONTOLOGY_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Local `fastembed` ONNX model used when the `semantic` extra is installed. `mpnet` picks the larger `paraphrase-multilingual-mpnet-base-v2` (see below) |
-| `AUTO_ONTOLOGY_MIN_SIMILARITY` | per model | Cosine floor for vector hits: 0.50 for MiniLM, 0.40 for mpnet, 0.50 for any other model |
+| `AUTO_ONTOLOGY_MIN_SIMILARITY` | per model | Cosine floor for vector hits: 0.50 for MiniLM, 0.40 for mpnet, 0.50 for any other model. `check_answerable` adds a margin per model on top (0.30, 0.40, 0.40) |
 | `AUTO_ONTOLOGY_EMBEDDING_CACHE` | unset | Optional cache directory for local `fastembed` model files |
 | `AUTO_ONTOLOGY_MCP_TOKEN` | unset | Token required by the HTTP transport (same as `--token`) |
 | `AUTO_ONTOLOGY_MCP_HOST` / `_PORT` | `127.0.0.1` / `8765` | HTTP bind address |

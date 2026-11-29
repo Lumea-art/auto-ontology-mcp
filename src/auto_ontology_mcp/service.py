@@ -16,7 +16,7 @@ import yaml
 from sqlglot import exp
 
 from . import __version__, guidance
-from .catalog import Scanner, TableFilter
+from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
     Connections,
@@ -34,7 +34,7 @@ from .knowledge import KNOWLEDGE_DS, SOURCES_TABLE, Knowledge, is_builtin
 from .naming import clean_label, compact, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
-from .semantic import ANSWERABLE_MARGIN, LEARN_FLOOR_RATIO, VectorIndex, content_hash
+from .semantic import LEARN_FLOOR_RATIO, VectorIndex, content_hash
 from .sqlcheck import SqlGuardError, analyze, extract_expressions, first_statement, guard_readonly, guard_sources, normalize_sql
 from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
@@ -99,10 +99,25 @@ class OntologyService:
         # The per-revision cached document list last synced per datasource: the same list object
         # means the same documents, so the vector sync skips hashing every document again.
         self._synced_docs: dict[str, tuple[Any, list[Any]]] = {}
+        # Per datasource: (vector sync cache key, noise level per document) for check_answerable.
+        self._noise: dict[str, tuple[tuple[str, str], dict[tuple[str, str], float]]] = {}
         self.knowledge = Knowledge(self)
         # Documents are rebuilt per search today; one entry per datasource, keyed on the store's
         # revision, removes the rebuild without ever serving a stale set.
         self._docs_cache: dict[str, tuple[int, list[Any]]] = {}
+        self._apply_pii_tags()
+
+    def _apply_pii_tags(self) -> None:
+        """Tag PII columns already in the catalog, so patterns set since the last scan hold at once."""
+        for ds in self.store.datasources():
+            try:
+                self.scanner.tag_pii(ds, self._pii_patterns(ds))
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not apply PII tags to %s", ds["name"], exc_info=True)
+
+    def _pii_patterns(self, ds: dict[str, Any], extra: list[str] | None = None) -> PiiPatterns:
+        """PII patterns for *ds*: the environment's, the datasource's saved ones, then *extra*."""
+        return PiiPatterns.parse([*self.settings.pii_columns, *(ds.get("pii_columns") or []), *(extra or [])])
 
     def semantic_status(self) -> dict[str, Any]:
         return self.vectors.status()
@@ -266,7 +281,7 @@ class OntologyService:
     # ============================================================== datasources
     def add_datasource(
         self, name: str, url: str, description: str | None = None, schemas: list[str] | None = None, scan: bool = True,
-        tables: list[str] | None = None,
+        tables: list[str] | None = None, pii_columns: list[str] | None = None,
     ) -> dict[str, Any]:
         if not self.settings.allow_datasource_tools:
             raise OntologyError("Adding datasources over MCP is disabled on this server (AUTO_ONTOLOGY_ALLOW_DATASOURCE_TOOLS=0).")
@@ -288,6 +303,8 @@ class OntologyService:
             "schemas": schemas or None,
             # Re-adding a datasource (say, a new password) keeps its saved filter; ['*'] clears it.
             "table_filter": split_patterns(tables) or (existing or {}).get("table_filter") or None,
+            # PII patterns only accumulate: a re-add without them must not lift a tag.
+            "pii_columns": _merged_patterns((existing or {}).get("pii_columns"), pii_columns),
             "created_at": existing["created_at"] if existing else now(),
         }
         self.connections.forget(ds["id"])
@@ -329,11 +346,18 @@ class OntologyService:
 
     def scan_datasource(
         self, datasource: str | None = None, schemas: list[str] | None = None, profile: bool = True,
-        tables: list[str] | None = None,
+        tables: list[str] | None = None, pii_columns: list[str] | None = None,
     ) -> dict[str, Any]:
         ds = self.ds(datasource)
+        if split_patterns(pii_columns):
+            merged = _merged_patterns(ds.get("pii_columns"), pii_columns)
+            self.store.update("datasource", ds["id"], {"pii_columns": merged})
+            self.store.log("datasource", ds["id"], "pii_columns", {"patterns": merged})
+            ds = {**ds, "pii_columns": merged}
         table_filter, filter_source = self._table_filter(ds, tables)
-        summary = self.scanner.scan(ds, schemas=schemas, profile=profile, tables=table_filter)
+        summary = self.scanner.scan(
+            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds)
+        )
         if table_filter is not None:
             summary["table_filter_source"] = filter_source
         ds = self.ds(ds["name"])
@@ -396,6 +420,9 @@ class OntologyService:
         out: dict[str, Any] = {"column": c["name"], "type": c.get("data_type")}
         if c.get("description"):
             out["description"] = c["description"]
+        if c.get("pii"):
+            out["pii"] = "Tagged PII: the server withholds its values."
+            return out
         samples = c.get("sample_values")
         if samples:
             if c.get("value_set_complete"):
@@ -1263,13 +1290,18 @@ class OntologyService:
         limit: int = 10,
         docs=None,
         *,
-        min_semantic: float | None = None,
+        strict: bool = False,
     ) -> list[dict[str, Any]]:
+        """Lexical search fused with vector hits above the model's floor.
+
+        ``strict`` (check_answerable) keeps a vector hit only when it clears max(floor, the
+        document's noise level) by the model's answerable margin, so a name close to everything
+        ("Tag" sits at 0.87 from "재고" with MiniLM) cannot cover a phrase by its cosine.
+        """
         doc_list = docs if docs is not None else self._docs(ds)
         if not self.vectors.is_available():
             return search(query, doc_list, kinds=kinds, limit=limit)
-        if min_semantic is None:
-            min_semantic = self.vectors.min_similarity
+        floor = self.vectors.min_similarity
         self._sync_ontology_vectors(ds, doc_list)
         wanted = [k for k in (kinds or SEARCH_DOC_KINDS) if k in SEARCH_DOC_KINDS] or list(SEARCH_DOC_KINDS)
         vec_hits = self.vectors.search(
@@ -1277,7 +1309,7 @@ class OntologyService:
             wanted,
             query,
             limit=max(limit * 3, 25),
-            min_similarity=min_semantic,
+            min_similarity=floor,
         )
         # A document scores the better of its full-text and name vectors.
         sem_scores: dict[tuple[str, str], float] = {}
@@ -1285,7 +1317,32 @@ class OntologyService:
             key = (h.kind, h.item_id.removesuffix(NAME_SUFFIX))
             if h.similarity > sem_scores.get(key, -1.0):
                 sem_scores[key] = h.similarity
+        min_semantic = floor
+        if strict:
+            margin = self.vectors.answerable_margin
+            noise = self._noise_levels(ds)
+            kept = {k: s for k, s in sem_scores.items() if s >= max(floor, noise.get(k, 0.0)) + margin}
+            dropped = sorted(set(sem_scores) - set(kept))
+            if dropped and any(sem_scores[k] >= floor + margin for k in dropped):
+                logger.info(
+                    "check_answerable: %r ignores vector hits on noisy names %s",
+                    query, ", ".join(f"{k[1]}={sem_scores[k]}/noise {noise.get(k)}" for k in dropped if sem_scores[k] >= floor + margin),
+                )
+            sem_scores, min_semantic = kept, floor + margin
         return search(query, doc_list, kinds=kinds, limit=limit, semantic_scores=sem_scores, min_semantic=min_semantic)
+
+    def _noise_levels(self, ds: dict[str, Any]) -> dict[tuple[str, str], float]:
+        """Noise level per (kind, document id), recomputed only when the vector index changes."""
+        key = self._synced_ontology_digest.get(ds["id"])
+        cached = self._noise.get(ds["id"])
+        if key is not None and cached is not None and cached[0] == key:
+            return cached[1]
+        levels = self.vectors.noise_levels(
+            f"ontology:{ds['id']}", list(SEARCH_DOC_KINDS), key=lambda iid: iid.removesuffix(NAME_SUFFIX)
+        )
+        if key is not None and levels:
+            self._noise[ds["id"]] = (key, levels)
+        return levels
 
     def search_ontology(self, query: str, kinds: list[str] | None = None, limit: int = 10, datasource: str | None = None) -> dict[str, Any]:
         ds = self.ds(datasource)
@@ -1633,7 +1690,7 @@ class OntologyService:
         for ent in entities:
             found = self._search(
                 ds, ent, kinds=["term", "attribute", "sql_attribute", "glossary", "table"], limit=6, docs=docs,
-                min_semantic=self.vectors.min_similarity + ANSWERABLE_MARGIN,
+                strict=True,
             )
             # As upstream, the glossary interprets a phrase and the semantic model covers it: a glossary
             # entry is never the match itself, its definition is looked up instead.
@@ -1727,7 +1784,7 @@ class OntologyService:
         if named:
             named.sort(key=lambda d: -len(d.title))
             return [{**d.payload, "kind": d.kind, "id": d.id, "name": d.title, "score": 1.0} for d in named[:3]]
-        hits = self._search(ds, definition, kinds=["term", "attribute", "sql_attribute"], limit=3, docs=docs)
+        hits = self._search(ds, definition, kinds=["term", "attribute", "sql_attribute"], limit=3, docs=docs, strict=True)
         return [h for h in hits if h["score"] >= 0.35]
 
     def _entity_links(self, ds: dict[str, Any], results: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1824,7 +1881,7 @@ class OntologyService:
         candidates = []
         for a in self.store.attributes_for_datasource(ds["id"]):
             dtype = (a.get("data_type") or "").lower()
-            if a.get("format") or id_base(a["column_name"]) is not None:
+            if a.get("pii") or a.get("format") or id_base(a["column_name"]) is not None:
                 continue
             if not any(k in dtype for k in ("char", "text", "string", "clob", "enum")) and dtype:
                 continue
@@ -1944,6 +2001,12 @@ class OntologyService:
     def lookup_values(self, column: str, contains: str | None = None, limit: int = 20, datasource: str | None = None) -> dict[str, Any]:
         ds = self.ds(datasource)
         col = self.column_ref(ds, column)
+        if col.get("pii"):
+            logger.info("lookup_values refused on PII column %s.%s", col["table_name"], col["name"])
+            raise OntologyError(
+                f"{col['table_name']}.{col['name']} is tagged PII, so the server does not return its values. "
+                "Do not filter on a guessed value; ask the user for the exact value if the question needs one."
+            )
         dialect = self.dialect(ds)
         table = qtable(col.get("schema_name") or None, col["table_name"])
         c = exp.column(exp.to_identifier(col["name"], quoted=True))
@@ -2268,6 +2331,12 @@ class OntologyService:
         return results[:10]
 
 
+def _merged_patterns(saved: list[str] | None, added: list[str] | None) -> list[str] | None:
+    """Saved patterns followed by the new ones, without repeats."""
+    merged = list(dict.fromkeys([*split_patterns(saved), *split_patterns(added)]))
+    return merged or None
+
+
 def _num(v: Any) -> float | None:
     try:
         return float(v)
@@ -2285,6 +2354,8 @@ def _column_line(a: dict[str, Any]) -> str:
     if a.get("name") and a["name"].casefold() != a["column"].casefold():
         head += f" [{a['name']}]"
     flags = [a.get("type") or "?"]
+    if a.get("pii"):
+        flags.append("PII, values withheld")
     if a.get("unique_in_sample"):
         flags.append("unique")
     if a.get("null_fraction"):
