@@ -81,7 +81,14 @@ CREATE TABLE IF NOT EXISTS catalog_column (
     list_separator TEXT,
     pii INTEGER NOT NULL DEFAULT 0,
     pii_from TEXT,
+    value_index_complete INTEGER NOT NULL DEFAULT 0,
     UNIQUE (table_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS catalog_column_value (
+    column_id TEXT NOT NULL REFERENCES catalog_column(id) ON DELETE CASCADE,
+    value TEXT NOT NULL,
+    PRIMARY KEY (column_id, value)
 );
 
 CREATE TABLE IF NOT EXISTS relationship (
@@ -324,6 +331,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("list_separator", "TEXT"),
         ("pii", "INTEGER NOT NULL DEFAULT 0"),
         ("pii_from", "TEXT"),
+        ("value_index_complete", "INTEGER NOT NULL DEFAULT 0"),
     ],
     "column_attribute": [
         ("synonyms", "TEXT"),
@@ -485,6 +493,34 @@ class Store:
         else:
             with self.tx() as c:
                 c.execute(sql, params)
+
+    # ------------------------------------------------------- column value index
+    def column_values(self, column_ids: list[str]) -> dict[str, list[str]]:
+        """The values indexed for these columns, keyed by column id."""
+        out: dict[str, list[str]] = {}
+        for start in range(0, len(column_ids), 500):
+            chunk = column_ids[start : start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for row in self.all(
+                f"SELECT column_id, value FROM catalog_column_value WHERE column_id IN ({marks})", chunk
+            ):
+                out.setdefault(row["column_id"], []).append(row["value"])
+        return out
+
+    def replace_column_values(self, column_id: str, values: list[str], con: sqlite3.Connection) -> None:
+        con.execute("DELETE FROM catalog_column_value WHERE column_id = ?", (column_id,))
+        if values:
+            con.executemany(
+                "INSERT OR IGNORE INTO catalog_column_value (column_id, value) VALUES (?, ?)",
+                [(column_id, str(value)) for value in values],
+            )
+
+    def clear_column_values(self, column_id: str, con: sqlite3.Connection | None = None) -> None:
+        if con is not None:
+            con.execute("DELETE FROM catalog_column_value WHERE column_id = ?", (column_id,))
+            return
+        with self.tx() as c:
+            c.execute("DELETE FROM catalog_column_value WHERE column_id = ?", (column_id,))
 
     def log(
         self,

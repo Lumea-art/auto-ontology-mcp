@@ -205,12 +205,21 @@ def _holds_values(c: dict[str, Any]) -> bool:
     return any(c.get(k) not in (None, 0, False) for k in _stored_empty_profile())
 
 
+def _is_text_column(c: dict[str, Any]) -> bool:
+    """A column whose values a name in a question could plausibly match: what _value_hits probes."""
+    declared = (c.get("data_type") or "").lower()
+    return bool(declared) and any(k in declared for k in ("char", "text", "string", "clob", "enum"))
+
+
 class Scanner:
-    def __init__(self, store: Store, connections: Connections, sample_rows: int, workers: int = 1) -> None:
+    def __init__(
+        self, store: Store, connections: Connections, sample_rows: int, workers: int = 1, value_index_max: int = 200
+    ) -> None:
         self.store = store
         self.connections = connections
         self.sample_rows = sample_rows
         self.workers = max(1, workers)
+        self.value_index_max = max(1, value_index_max)
 
     # ------------------------------------------------------------------ helpers
     def _run(self, ds: dict[str, Any], sql: str, max_rows: int | None = None) -> list[list[Any]]:
@@ -840,10 +849,16 @@ class Scanner:
                         new_by_name[label] = by_name[label]
                     if origin:
                         new_inherited[label] = origin
+                # A column that becomes PII loses everything profiling derived from its values,
+                # including the local value index, in the same update as the tag.
+                scrub = pii and (_holds_values(c) or c.get("value_index_complete"))
+                if scrub:
+                    values.update(_stored_empty_profile())
+                    values["value_index_complete"] = 0
                 if values:
                     self.store.update("catalog_column", c["id"], values, con)
-                if pii and _holds_values(c):
-                    self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
+                if scrub:
+                    self.store.clear_column_values(c["id"], con)
                     cleared += 1
             if cleared:
                 self.store.mark_scrub(con)
@@ -1088,6 +1103,38 @@ class Scanner:
                     column_stats["value_set_complete"] = True
             except Exception:  # noqa: BLE001
                 pass
+
+        # The local value index: the small value sets a question can name, kept so answerability
+        # does not have to LIKE-sweep the database later. PII columns never reach this point with
+        # values, and are excluded again in the commit.
+        by_name = {c["name"]: c for c in columns}
+        for name, column_stats in stats.items():
+            column = by_name.get(name)
+            if column is None or name in pii or not _is_text_column(column) or column_stats.get("is_unique"):
+                column_stats["index_values"] = None
+                continue
+            if column_stats.get("value_set_complete"):
+                values = column_stats.get("sample_values") or []
+                column_stats["index_values"] = [v for v in values if isinstance(v, str)]
+                continue
+            distinct = column_stats.get("distinct_in_sample")
+            if distinct is None or distinct > self.value_index_max:
+                column_stats["index_values"] = None
+                continue
+            try:
+                quoted = quote_ident(name)
+                rows = self._run(
+                    ds,
+                    f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL "
+                    f"LIMIT {self.value_index_max + 1}",
+                )
+                values = [r[0] for r in rows]
+                if len(values) <= self.value_index_max:
+                    column_stats["index_values"] = [v for v in values if isinstance(v, str)]
+                else:
+                    column_stats["index_values"] = None
+            except Exception:  # noqa: BLE001
+                column_stats["index_values"] = None
         return _Probe(stats, row_count, [], True)
 
     def _commit_probe(self, table: dict[str, Any], probe: _Probe) -> None:
@@ -1100,6 +1147,11 @@ class Scanner:
                 col = by_name.get(name)
                 if not col:
                     continue
+                values = None if col.get("pii") else s.get("index_values")
+                if values is None:
+                    self.store.clear_column_values(col["id"], con)
+                else:
+                    self.store.replace_column_values(col["id"], values, con)
                 self.store.update(
                     "catalog_column",
                     col["id"],
@@ -1113,6 +1165,7 @@ class Scanner:
                         "format": s["format"],
                         "value_set_complete": bool(s.get("value_set_complete")),
                         "list_separator": s.get("list_separator"),
+                        "value_index_complete": 1 if values is not None else 0,
                     },
                     con,
                 )
