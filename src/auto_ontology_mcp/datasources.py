@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import decimal
+import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass
@@ -211,6 +212,13 @@ def _readonly_engine(url: str, timeout_s: int, oracle_client_lib: str | None = N
             # Must be the first statement of each transaction; every use ends in a rollback.
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
 
+    if backend == "sqlite":
+
+        @sa.event.listens_for(engine, "connect")
+        def _sqlite_value_limit(dbapi_con, _record):
+            # Refuse an oversized value before it is built; _cap only trims it afterwards.
+            dbapi_con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _SQLITE_MAX_LENGTH)
+
     if backend in ("mysql", "mariadb"):
 
         @sa.event.listens_for(engine, "connect")
@@ -260,6 +268,19 @@ def json_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): json_value(v) for k, v in value.items()}
     return str(value)
+
+
+# printf('%.*c', N, 'x') returns N chars near-instantly, so the statement timeout never fires.
+_MAX_VALUE_CHARS = 100_000
+# Largest string, blob or row SQLite may build or read: above what a real table holds,
+# far below what printf/replace/hex can ask for.
+_SQLITE_MAX_LENGTH = 50_000_000
+
+
+def _cap(value: Any) -> Any:
+    if isinstance(value, str) and len(value) > _MAX_VALUE_CHARS:
+        return value[:_MAX_VALUE_CHARS] + f"... [truncated, {len(value):,} chars in total]"
+    return value
 
 
 class Connections:
@@ -327,7 +348,7 @@ class Connections:
                     fetched = result.fetchmany(max_rows + 1)
                     truncated = len(fetched) > max_rows
                     fetched = fetched[:max_rows]
-                rows = [[json_value(v) for v in row] for row in fetched]
+                rows = [[_cap(json_value(v)) for v in row] for row in fetched]
                 return QueryResult(columns=columns, rows=rows, truncated=truncated)
             finally:
                 if timer is not None:

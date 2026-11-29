@@ -635,7 +635,7 @@ The server writes in exactly one place: `~/.auto-ontology-mcp/knowledge.sqlite`,
 2. **Read-only connections.** SQLite opens with `mode=ro`, PostgreSQL with `default_transaction_read_only`, DuckDB with `read_only`, MySQL with a read-only session, and Oracle runs `SET TRANSACTION READ ONLY` at the start of every transaction. A PL/SQL function declared `PRAGMA AUTONOMOUS_TRANSACTION` can still write outside that transaction, so on Oracle a read-only account matters even more.
 3. **Rollback.** Every transaction is rolled back.
 
-Queries time out after 30 seconds and return at most 500 rows (100 by default).
+Queries time out after 30 seconds and return at most 500 rows (100 by default). A text value over 100,000 characters is cut in the result, and SQLite refuses to build a value over 50 MB.
 
 **Personal data.** Tag the columns that hold it with `pii_columns` on `add_datasource` or `scan_datasource`, `--pii-columns` on the CLI, or `AUTO_ONTOLOGY_PII_COLUMNS` (globs: `email`, `users.phone`, `hr.staff.*`; `!users.nickname` removes a tag). A tagged column is left out of the profiling `SELECT`, gets no samples, range or uniqueness in the store, and `lookup_values`, `validate_sql`'s literal and range probes and `check_answerable`'s value search skip it. Tagging a column that was already profiled clears what was stored. A tag stays until a `!` pattern removes it, and when a table's tags cannot be read, its values are not sampled and every stored profile of it is cleared. `run_sql` still returns what the query selects, and join checks count matching keys without returning them.
 
