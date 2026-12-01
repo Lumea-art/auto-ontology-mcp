@@ -20,6 +20,7 @@ import sqlite3
 import struct
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,8 @@ def answerable_margin(model_name: str) -> float:
 
 _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[tuple[str, str | None], Any] = {}
+# Background downloads started by FastEmbedder.prefetch: key -> (thread, the cache dict in use then).
+_PRELOADS: dict[tuple[str, str | None], tuple[threading.Thread, dict]] = {}
 
 
 def _sqlite_extension_supported() -> bool:
@@ -264,6 +267,14 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
+def _log_embed(texts: int, seconds: float) -> None:
+    # Debug only: the hybrid search embeds one query per call, an info line each would flood logs.
+    logger.debug(
+        "semantic embed of %d texts in %.3fs", texts, seconds,
+        extra={"semantic_timing": ("embed", {"texts": texts, "seconds": seconds})},
+    )
+
+
 class FastEmbedder:
     """Lazy wrapper around ``fastembed.TextEmbedding`` with process-wide model caching."""
 
@@ -275,22 +286,154 @@ class FastEmbedder:
     def model_name(self) -> str:
         return self._model_name
 
+    def _load_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"model_name": self._model_name}
+        if self._cache_dir:
+            kwargs["cache_dir"] = self._cache_dir
+        return kwargs
+
+    def prefetch(self) -> threading.Thread | None:
+        """Download the model files in a daemon thread so the network fetch overlaps other work;
+        the first ``_model()`` call waits for it and then loads the model on its own thread.
+
+        Only the download runs in the background (``lazy_load=True``): parsing the tokenizer and
+        building the ONNX session are CPU work that, run beside other tests on a 4-vCPU CI runner,
+        slowed them by as much as it saved (AOM-124 probe). fastembed is imported and the cache
+        dict captured here, so later monkeypatches of ``importlib`` or ``_MODEL_CACHE`` (tests)
+        neither redirect nor block the prefetch.
+        """
+        key = (self._model_name, self._cache_dir)
+        if key in _MODEL_CACHE:
+            return None
+        pending = _PRELOADS.get(key)
+        if pending is not None:
+            return pending[0]
+        fastembed = importlib.import_module("fastembed")
+        kwargs = {**self._load_kwargs(), "lazy_load": True}
+
+        def run() -> None:
+            started = time.perf_counter()
+            try:
+                fastembed.TextEmbedding(**kwargs)
+            except Exception as exc:  # the first _model() call downloads it again and raises
+                logger.warning("semantic prefetch of %s failed: %s", key[0], exc)
+                return
+            took = time.perf_counter() - started
+            logger.info(
+                "semantic prefetch of %s done in %.2fs", key[0], took,
+                extra={"semantic_timing": ("prefetch", {"download": took})},
+            )
+
+        thread = threading.Thread(target=run, name="fastembed-prefetch", daemon=True)
+        _PRELOADS[key] = (thread, _MODEL_CACHE)
+        logger.info("semantic prefetch of %s started", key[0])
+        thread.start()
+        return thread
+
+    def preload(self) -> threading.Thread | None:
+        """Load the whole model (tokenizer and ONNX session) in a daemon thread, after the running
+        download if ``prefetch`` started one; the first ``_model()`` call waits for it.
+
+        Call it right before model-free work that leaves CPU to spare (a single-threaded Python
+        pass): the load overlaps that work. Beside multi-threaded work it slows both (AOM-124).
+        """
+        key = (self._model_name, self._cache_dir)
+        if key in _MODEL_CACHE:
+            return None
+        pending = _PRELOADS.get(key)
+        if pending is not None and pending[0].name == "fastembed-preload" and pending[1] is _MODEL_CACHE:
+            return pending[0]
+        download = pending[0] if pending is not None and pending[1] is _MODEL_CACHE else None
+        fastembed = importlib.import_module("fastembed")
+        cache = _MODEL_CACHE
+
+        def run() -> None:
+            started = time.perf_counter()
+            if download is not None:
+                download.join()
+            waited = time.perf_counter() - started
+            try:
+                with _MODEL_LOCK:
+                    if key in cache:
+                        return
+                    model, stages = self._load_staged(fastembed.TextEmbedding)
+                    cache[key] = model
+            except Exception as exc:  # the first _model() call loads it again and raises
+                logger.warning("semantic preload of %s failed: %s", key[0], exc)
+                return
+            stages = {"download_wait": waited, **stages, "total": time.perf_counter() - started}
+            logger.info(
+                "semantic model %s preloaded: %s", key[0], " ".join(f"{k}={v:.2f}s" for k, v in stages.items()),
+                extra={"semantic_timing": ("model_preload", stages)},
+            )
+
+        thread = threading.Thread(target=run, name="fastembed-preload", daemon=True)
+        _PRELOADS[key] = (thread, cache)
+        logger.info("semantic preload of %s started", key[0])
+        thread.start()
+        return thread
+
     def _model(self) -> Any:
         key = (self._model_name, self._cache_dir)
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
             return cached
+        started = time.perf_counter()
+        pending = _PRELOADS.get(key)
+        if pending is not None and pending[1] is _MODEL_CACHE:
+            pending[0].join()
+        waited = time.perf_counter() - started
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(key)
             if cached is not None:
+                logger.info(
+                    "semantic model %s ready after waiting %.2fs for its preload", key[0], waited,
+                    extra={"semantic_timing": ("model_wait", {"preload_wait": waited})},
+                )
                 return cached
             fastembed = importlib.import_module("fastembed")
-            kwargs: dict[str, Any] = {"model_name": self._model_name}
-            if self._cache_dir:
-                kwargs["cache_dir"] = self._cache_dir
-            model = fastembed.TextEmbedding(**kwargs)
+            model, stages = self._load_staged(fastembed.TextEmbedding)
             _MODEL_CACHE[key] = model
-            return model
+        stages = {"download_wait": waited, **stages}
+        stages["total"] = time.perf_counter() - started
+        logger.info(
+            "semantic model %s loaded: %s", key[0], " ".join(f"{k}={v:.2f}s" for k, v in stages.items()),
+            extra={"semantic_timing": ("model_load", stages)},
+        )
+        return model
+
+    def _load_staged(self, text_embedding: Any) -> tuple[Any, dict[str, float]]:
+        """Build the model in separately timed stages: model files (the download when the prefetch
+        did not run), tokenizer, ONNX session. Any other class (test fakes of fastembed) is built in
+        one step, timed as ``load``."""
+        t0 = time.perf_counter()
+        if getattr(text_embedding, "__module__", "").split(".")[0] != "fastembed":
+            return text_embedding(**self._load_kwargs()), {"load": time.perf_counter() - t0}
+        model = text_embedding(**self._load_kwargs(), lazy_load=True)
+        t1 = time.perf_counter()
+        inner = getattr(model, "model", None)
+        stages = {"files": t1 - t0}
+        if inner is not None and hasattr(inner, "_ensure_tokenizer") and hasattr(inner, "load_onnx_model"):
+            inner._ensure_tokenizer()
+            t2 = time.perf_counter()
+            inner.load_onnx_model()  # reuses the tokenizer loaded above
+            stages.update(tokenizer=t2 - t1, onnx_session=time.perf_counter() - t2)
+        return model, stages
+
+    # The model pads every text of a batch to its longest one; texts sorted by length in
+    # small batches cut the padding (302 benchmark texts: 2.7s in one batch, 0.7s this way).
+    EMBED_BATCH_SIZE = 32
+
+    @classmethod
+    def _run_sorted(cls, fn: Any, items: list[str]) -> list[list[float]]:
+        order = sorted(range(len(items)), key=lambda i: len(items[i]))
+        started = time.perf_counter()
+        vecs = list(fn([items[i] for i in order], batch_size=cls.EMBED_BATCH_SIZE))
+        _log_embed(len(items), time.perf_counter() - started)
+        out: list[list[float]] = [[] for _ in items]
+        for i, v in zip(order, vecs):
+            out[i] = normalize_vector(v)
+        return out
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         items = list(texts)
@@ -298,7 +441,7 @@ class FastEmbedder:
             return []
         model = self._model()
         fn = getattr(model, "passage_embed", None) or model.embed
-        return [normalize_vector(v) for v in fn(items)]
+        return self._run_sorted(fn, items)
 
     def embed_query(self, text: str) -> list[float]:
         vecs = self.embed_queries([text])
@@ -310,7 +453,12 @@ class FastEmbedder:
             return []
         model = self._model()
         fn = getattr(model, "query_embed", None) or model.embed
-        return [normalize_vector(v) for v in fn(items)]
+        if len(items) == 1:
+            started = time.perf_counter()
+            out = [normalize_vector(v) for v in fn(items)]
+            _log_embed(1, time.perf_counter() - started)
+            return out
+        return self._run_sorted(fn, items)
 
 
 @dataclass(frozen=True)
@@ -348,6 +496,12 @@ class VectorIndex:
         self._lock = threading.RLock()
         self._sqlite_vec_loaded: bool | None = None
         self._last_error: str | None = None
+        # Set inside batched(): sync_items calls collect here and flush as one sync_many.
+        self._pending: dict[tuple[str, str], dict[str, str]] | None = None
+        # One request embeds the same query for ontology and knowledge search (and agents repeat
+        # searches): the last few query vectors are kept so only the first embedding runs the model.
+        self._query_vectors: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+        self._text_vectors: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
 
     @property
     def model_name(self) -> str:
@@ -431,6 +585,8 @@ class VectorIndex:
         con = sqlite3.connect(self.path, timeout=30)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA journal_mode = WAL")
+        # WAL + NORMAL stays corruption-safe and skips an fsync per commit (vectors are rebuildable).
+        con.execute("PRAGMA synchronous = NORMAL")
         use_vec0 = self._should_use_sqlite_vec() and self._can_load_sqlite_vec()
         if use_vec0:
             sqlite_vec = importlib.import_module("sqlite_vec")
@@ -466,6 +622,7 @@ class VectorIndex:
             """
         )
         con.execute("CREATE INDEX IF NOT EXISTS idx_vec_items_scope_kind ON vec_items (scope, kind)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_vec_items_hash ON vec_items (content_hash)")
 
     @staticmethod
     def _meta(con: sqlite3.Connection) -> dict[str, str]:
@@ -512,90 +669,147 @@ class VectorIndex:
 
         Only new or changed texts are embedded; removed items are deleted.
         """
+        return self.sync_many([(scope, kind, items)])[(scope, kind)]
+
+    @contextmanager
+    def batched(self) -> Iterator[None]:
+        """Defer every ``sync_items`` call to one ``sync_many`` (one embedding call) at exit.
+
+        A later call for the same ``(scope, kind)`` replaces the earlier one, so a setup that
+        saves twenty concepts one by one embeds them once instead of in twenty small batches.
+        """
+        if self._pending is not None:  # nested: the outer block flushes
+            yield
+            return
+        self._pending = {}
+        try:
+            yield
+        finally:
+            with self._lock:
+                pending, self._pending = self._pending, None
+        if pending:
+            logger.info("Flushing %d deferred vector syncs in one embedding call", len(pending))
+            self.sync_many([(s, k, items) for (s, k), items in pending.items()])
+
+    def sync_many(self, batches: Sequence[tuple[str, str, dict[str, str]]]) -> dict[tuple[str, str], dict[str, int]]:
+        """Sync several ``(scope, kind, {item_id: text})`` partitions with at most one embedding call.
+
+        A text whose content hash already has a vector anywhere in the index (another partition,
+        or an earlier item of this call) copies that vector instead of being embedded again.
+        """
+        empty = {"embedded": 0, "deleted": 0, "unchanged": 0}
+        keys = [(s, k) for s, k, _ in batches]
         if not self.is_available():
-            return {"embedded": 0, "deleted": 0, "unchanged": 0}
-        cleaned = {str(k): v.strip() for k, v in items.items() if v and v.strip()}
-        wanted_hashes = {k: content_hash(v) for k, v in cleaned.items()}
-        partition = self._partition(scope, kind)
+            return {key: dict(empty) for key in keys}
+        if self._pending is not None:
+            with self._lock:
+                if self._pending is not None:
+                    for s, k, items in batches:
+                        self._pending[(s, k)] = dict(items)
+                    return {key: {**empty, "deferred": 1} for key in keys}
+        plans = []
+        for scope, kind, items in batches:
+            cleaned = {str(k): v.strip() for k, v in items.items() if v and v.strip()}
+            plans.append((scope, kind, cleaned, {k: content_hash(v) for k, v in cleaned.items()}))
 
         with self._lock:
             try:
                 with self._connect() as (con, use_vec0):
-                    meta = self._meta(con)
-                    expected_backend = "vec0" if use_vec0 else "blob"
-                    if meta.get("model") != self._model_name or meta.get("backend") != expected_backend:
-                        self._reset_vectors(con, use_vec0, self._model_name, None)
-                        meta = self._meta(con)
-
-                    existing = {
-                        r["item_id"]: (int(r["id"]), r["content_hash"])
-                        for r in con.execute(
-                            "SELECT id, item_id, content_hash FROM vec_items WHERE scope = ? AND kind = ?",
-                            (scope, kind),
-                        )
-                    }
-                    gone_rowids = [rid for iid, (rid, _) in existing.items() if iid not in wanted_hashes]
-                    to_embed = [
-                        (iid, cleaned[iid], h)
-                        for iid, h in wanted_hashes.items()
-                        if existing.get(iid, (None, None))[1] != h
-                    ]
-
-                    if not gone_rowids and not to_embed:
-                        return {"embedded": 0, "deleted": 0, "unchanged": len(wanted_hashes)}
-
-                    stored_dim = int(meta["dim"]) if meta.get("dim") else None
-                    table_name = "vec_embeddings" if use_vec0 else "vec_blobs"
-
-                    if gone_rowids:
-                        if stored_dim is not None:
-                            con.executemany(f"DELETE FROM {table_name} WHERE rowid = ?", [(r,) for r in gone_rowids])
-                        con.executemany("DELETE FROM vec_items WHERE id = ?", [(r,) for r in gone_rowids])
-
-                    if to_embed:
-                        vectors = self._get_embedder().embed_documents([text for _, text, _ in to_embed])
-                        if len(vectors) != len(to_embed):
-                            raise RuntimeError("Embedder returned mismatched vector count.")
-                        dim = len(vectors[0])
-                        if stored_dim is None:
-                            con.execute("INSERT OR REPLACE INTO vec_meta (key, value) VALUES ('dim', ?)", (str(dim),))
-                            self._ensure_vector_table(con, use_vec0, dim)
-                        elif stored_dim != dim:
-                            self._reset_vectors(con, use_vec0, self._model_name, dim)
-                            existing = {}
-                            to_embed = [(iid, cleaned[iid], h) for iid, h in wanted_hashes.items()]
-                            vectors = self._get_embedder().embed_documents([text for _, text, _ in to_embed])
-
-                        stamp = now()
-                        for (iid, _, h), vec in zip(to_embed, vectors):
-                            blob = serialize_float32(vec)
-                            prev = existing.get(iid)
-                            if prev is not None:
-                                rid = prev[0]
-                                con.execute(
-                                    "UPDATE vec_items SET content_hash = ?, updated_at = ? WHERE id = ?",
-                                    (h, stamp, rid),
-                                )
-                                con.execute(f"DELETE FROM {table_name} WHERE rowid = ?", (rid,))
-                            else:
-                                cur = con.execute(
-                                    "INSERT INTO vec_items (scope, kind, item_id, content_hash, updated_at) VALUES (?, ?, ?, ?, ?)",
-                                    (scope, kind, iid, h, stamp),
-                                )
-                                rid = int(cur.lastrowid)
-                            con.execute(
-                                f"INSERT INTO {table_name} (rowid, partition, embedding) VALUES (?, ?, ?)",
-                                (rid, partition, blob),
-                            )
-                    return {
-                        "embedded": len(to_embed),
-                        "deleted": len(gone_rowids),
-                        "unchanged": max(0, len(wanted_hashes) - len(to_embed)),
-                    }
+                    return self._sync_plans(con, use_vec0, plans)
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
-                logger.warning("Vector index sync failed for %s/%s; continuing with lexical search: %s", scope, kind, exc)
-                return {"embedded": 0, "deleted": 0, "unchanged": 0}
+                logger.warning("Vector index sync failed for %s; continuing with lexical search: %s", keys, exc)
+                return {key: dict(empty) for key in keys}
+
+    def _sync_plans(self, con: sqlite3.Connection, use_vec0: bool, plans: list) -> dict[tuple[str, str], dict[str, int]]:
+        meta = self._meta(con)
+        expected_backend = "vec0" if use_vec0 else "blob"
+        if meta.get("model") != self._model_name or meta.get("backend") != expected_backend:
+            self._reset_vectors(con, use_vec0, self._model_name, None)
+            meta = self._meta(con)
+        stored_dim = int(meta["dim"]) if meta.get("dim") else None
+        table_name = "vec_embeddings" if use_vec0 else "vec_blobs"
+
+        stats: dict[tuple[str, str], dict[str, int]] = {}
+        # (scope, kind, item_id, hash, existing rowid or None)
+        writes: list[tuple[str, str, str, str, int | None]] = []
+        texts: dict[str, str] = {}
+        gone_all: list[int] = []
+        for scope, kind, cleaned, wanted in plans:
+            existing = {
+                r["item_id"]: (int(r["id"]), r["content_hash"])
+                for r in con.execute(
+                    "SELECT id, item_id, content_hash FROM vec_items WHERE scope = ? AND kind = ?", (scope, kind)
+                )
+            }
+            gone = [rid for iid, (rid, _) in existing.items() if iid not in wanted]
+            todo = [(iid, h) for iid, h in wanted.items() if existing.get(iid, (None, None))[1] != h]
+            gone_all.extend(gone)
+            for iid, h in todo:
+                writes.append((scope, kind, iid, h, existing.get(iid, (None, None))[0]))
+                texts.setdefault(h, cleaned[iid])
+            stats[(scope, kind)] = {
+                "embedded": len(todo), "deleted": len(gone), "unchanged": max(0, len(wanted) - len(todo)),
+            }
+        if not gone_all and not writes:
+            return stats
+
+        if gone_all:
+            if stored_dim is not None:
+                con.executemany(f"DELETE FROM {table_name} WHERE rowid = ?", [(r,) for r in gone_all])
+            con.executemany("DELETE FROM vec_items WHERE id = ?", [(r,) for r in gone_all])
+        if not writes:
+            return stats
+
+        # Reuse a stored vector with the same content hash (another partition, or an unchanged item).
+        blobs: dict[str, bytes] = {}
+        if stored_dim is not None:
+            hashes = list(texts)
+            for i in range(0, len(hashes), 500):
+                chunk = hashes[i : i + 500]
+                marks = ",".join("?" * len(chunk))
+                for r in con.execute(
+                    f"SELECT i.content_hash, e.embedding FROM vec_items i JOIN {table_name} e ON e.rowid = i.id "
+                    f"WHERE i.content_hash IN ({marks})",
+                    chunk,
+                ):
+                    blobs.setdefault(r["content_hash"], bytes(r["embedding"]))
+        missing = [h for h in texts if h not in blobs]
+        if missing:
+            vectors = self._get_embedder().embed_documents([texts[h] for h in missing])
+            if len(vectors) != len(missing):
+                raise RuntimeError("Embedder returned mismatched vector count.")
+            dim = len(vectors[0])
+            if stored_dim is None:
+                con.execute("INSERT OR REPLACE INTO vec_meta (key, value) VALUES ('dim', ?)", (str(dim),))
+                self._ensure_vector_table(con, use_vec0, dim)
+            elif stored_dim != dim:
+                # The model changed shape under the same name: rebuild every listed partition.
+                self._reset_vectors(con, use_vec0, self._model_name, dim)
+                return self._sync_plans(con, use_vec0, plans)
+            for h, vec in zip(missing, vectors):
+                blobs[h] = serialize_float32(vec)
+        logger.info(
+            "Vector sync: %d items in %d partitions, %d embedded, %d reused, %d deleted",
+            len(writes), len(stats), len(missing), len(texts) - len(missing), len(gone_all),
+        )
+
+        stamp = now()
+        for scope, kind, iid, h, rid in writes:
+            if rid is not None:
+                con.execute("UPDATE vec_items SET content_hash = ?, updated_at = ? WHERE id = ?", (h, stamp, rid))
+                con.execute(f"DELETE FROM {table_name} WHERE rowid = ?", (rid,))
+            else:
+                cur = con.execute(
+                    "INSERT INTO vec_items (scope, kind, item_id, content_hash, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (scope, kind, iid, h, stamp),
+                )
+                rid = int(cur.lastrowid)
+            con.execute(
+                f"INSERT INTO {table_name} (rowid, partition, embedding) VALUES (?, ?, ?)",
+                (rid, self._partition(scope, kind), blobs[h]),
+            )
+        return stats
 
     def _probe_vectors(self) -> list[list[list[float]]]:
         cached = getattr(self, "_probe_cache", None)
@@ -659,14 +873,49 @@ class VectorIndex:
         )
         return levels
 
+    QUERY_MEMO_SIZE = 32
+    TEXT_MEMO_SIZE = 64
+
+    def _embed_query(self, query: str) -> list[float]:
+        """Embed ``query`` once per model; repeated queries reuse the kept vector (caller holds the lock)."""
+        key = (self._model_name, query)
+        vec = self._query_vectors.get(key)
+        if vec is not None:
+            self._query_vectors.move_to_end(key)
+            return vec
+        vec = self._get_embedder().embed_query(query)
+        if vec:
+            self._query_vectors[key] = vec
+            if len(self._query_vectors) > self.QUERY_MEMO_SIZE:
+                self._query_vectors.popitem(last=False)
+        return vec
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Embed document ``texts``, reusing vectors kept from earlier calls (caller holds the lock)."""
+        memo = self._text_vectors
+        missing = list(dict.fromkeys(t for t in texts if (self._model_name, t) not in memo))
+        if missing:
+            fresh = self._get_embedder().embed_documents(missing)
+            if len(fresh) != len(missing):
+                raise RuntimeError("Embedder returned mismatched vector count.")
+            for t, v in zip(missing, fresh):
+                memo[(self._model_name, t)] = v
+        out = []
+        for t in texts:
+            memo.move_to_end((self._model_name, t))
+            out.append(memo[(self._model_name, t)])
+        while len(memo) > self.TEXT_MEMO_SIZE:
+            memo.popitem(last=False)
+        return out
+
     def similarities(self, query: str, texts: Sequence[str]) -> list[float] | None:
         """Cosine similarity of ``query`` to each of ``texts``; None when embeddings are off or fail."""
         if not self.is_available() or not (query or "").strip() or not texts:
             return None
         with self._lock:
             try:
-                qvec = self._get_embedder().embed_query(query.strip())
-                vecs = self._get_embedder().embed_documents(list(texts))
+                qvec = self._embed_query(query.strip())
+                vecs = self._embed_texts(list(texts))
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 logger.warning("Embedding for similarity failed: %s", exc)
@@ -696,7 +945,7 @@ class VectorIndex:
 
         with self._lock:
             try:
-                qvec = self._get_embedder().embed_query(query.strip())
+                qvec = self._embed_query(query.strip())
                 if not qvec:
                     return []
                 qblob = serialize_float32(qvec)

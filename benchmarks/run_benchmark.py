@@ -20,6 +20,8 @@ With ``--semantic`` it also runs the ``semantic_search`` task set (synonym,
 paraphrase and Korean-English cross-lingual queries) twice, once lexical-only
 and once with the optional local hybrid search (fastembed + sqlite-vec), and
 reports recall@3, MRR and latency for both modes side by side.
+``--semantic-vectors FILE`` keeps the document vectors between runs, so a
+repeated run (the CI semantic test) embeds only the texts that changed.
 
 All runs execute inside an isolated temporary directory without touching user
 state or requesting GUI focus.
@@ -34,6 +36,8 @@ import logging
 import math
 import os
 import platform
+import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -47,7 +51,14 @@ from typing import Any
 from auto_ontology_mcp.config import Settings
 from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.demo_knowledge import seed_demo_knowledge
-from auto_ontology_mcp.semantic import model_disk_bytes, normalize_vector
+from auto_ontology_mcp.knowledge import KNOWLEDGE_DS
+from auto_ontology_mcp.semantic import (
+    content_hash,
+    deserialize_float32,
+    model_disk_bytes,
+    normalize_vector,
+    serialize_float32,
+)
 from auto_ontology_mcp.service import OntologyService
 
 logger = logging.getLogger("auto_ontology_mcp.benchmark")
@@ -107,6 +118,95 @@ class HashEmbedder:
 
     def embed_query(self, text: str) -> list[float]:
         return self._encode(text)
+
+
+class KeptVectors:
+    """Wraps an embedder so the vectors of document texts are kept in a file between runs.
+
+    The file maps a text's content hash to the vector one model gave it. A text found there is not
+    embedded again; the rest go to the wrapped embedder, and ``save`` rewrites the file with the
+    texts this run asked for, so an edited corpus embeds only what changed and leaves nothing stale
+    behind. Keys are content hashes because item ids are new in every run's store. A file from
+    another model, or one that cannot be read, is ignored. Queries always go to the model.
+    """
+
+    def __init__(self, embedder: Any, path: Path) -> None:
+        self._inner = embedder
+        self.path = Path(path)
+        self.model_name = embedder.model_name
+        self.reused = 0
+        self.embedded = 0
+        self._used: dict[str, bytes] = {}
+        self._kept = self._load()
+
+    def __getattr__(self, name: str) -> Any:  # embed_query, embed_queries, preload: the model's own
+        return getattr(self._inner, name)
+
+    def _load(self) -> dict[str, bytes]:
+        if not self.path.is_file():
+            return {}
+        try:
+            con = sqlite3.connect(self.path)
+            try:
+                meta = dict(con.execute("SELECT key, value FROM meta"))
+                if meta.get("model") != self.model_name:
+                    logger.info("kept vectors at %s are from model %s, not %s: ignored", self.path, meta.get("model"), self.model_name)
+                    return {}
+                size = 4 * int(meta["dim"])
+                kept = {h: bytes(b) for h, b in con.execute("SELECT hash, embedding FROM vectors") if len(b) == size}
+            finally:
+                con.close()
+        except (sqlite3.Error, KeyError, ValueError) as exc:
+            logger.warning("kept vectors at %s cannot be read (%s): ignored", self.path, exc)
+            return {}
+        logger.info("kept vectors: %d texts of model %s loaded from %s", len(kept), self.model_name, self.path)
+        return kept
+
+    def embed_documents(self, texts: Any) -> list[list[float]]:
+        items = list(texts)
+        hashes = [content_hash(t) for t in items]
+        by_hash = dict(zip(hashes, items))
+        missing = [h for h in by_hash if h not in self._used and h not in self._kept]
+        if missing:
+            fresh = self._inner.embed_documents([by_hash[h] for h in missing])
+            if len(fresh) != len(missing):
+                raise RuntimeError("Embedder returned mismatched vector count.")
+            for h, vec in zip(missing, fresh):
+                self._used[h] = serialize_float32(vec)
+            self.embedded += len(missing)
+        for h in by_hash:
+            if h not in self._used:
+                self._used[h] = self._kept[h]
+                self.reused += 1
+        # Fresh and kept vectors both come back as float32, so a run that reuses scores like the one that embedded.
+        return [deserialize_float32(self._used[h]) for h in hashes]
+
+    def save(self) -> None:
+        """Rewrite the file with the vectors this run used; an unchanged set leaves the file alone."""
+        if not self._used or self._used.keys() == self._kept.keys():
+            return
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.unlink(missing_ok=True)
+            con = sqlite3.connect(tmp)
+            try:
+                with con:
+                    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    con.execute("CREATE TABLE vectors (hash TEXT PRIMARY KEY, embedding BLOB NOT NULL)")
+                    dim = len(next(iter(self._used.values()))) // 4
+                    con.executemany("INSERT INTO meta VALUES (?, ?)", [("model", self.model_name), ("dim", str(dim))])
+                    con.executemany("INSERT INTO vectors VALUES (?, ?)", sorted(self._used.items()))
+            finally:
+                con.close()
+            os.replace(tmp, self.path)
+        except (OSError, sqlite3.Error) as exc:  # the next run embeds again; the benchmark itself is done
+            logger.warning("kept vectors could not be written to %s: %s", self.path, exc)
+            return
+        logger.info(
+            "kept vectors: wrote %d texts of model %s to %s (%d reused, %d embedded this run)",
+            len(self._used), self.model_name, self.path, self.reused, self.embedded,
+        )
 
 
 def _git_commit() -> str:
@@ -862,6 +962,48 @@ def run_answerable_benchmark(
     return result
 
 
+def _prepare_semantic_template(root: Path, demo_db: Path, setup: dict[str, Any]) -> Path:
+    """Scan the demo and apply the setup once in a lexical store; fold its WALs so a file copy is complete."""
+    t0 = time.perf_counter()
+    svc, _ = _make_service(root, demo_db)
+    _apply_setup(svc, setup)
+    for path in (svc.settings.store_path, svc.knowledge.path):
+        if path.exists():
+            con = sqlite3.connect(path)
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+    logger.info("semantic benchmark: prepared the demo store template in %.0fms", (time.perf_counter() - t0) * 1000.0)
+    return root
+
+
+def _open_store_copy(
+    template: Path, root: Path, *, semantic: bool, embedder: Any = None, model: str | None = None
+) -> OntologyService:
+    """A service over a private copy of the template store, its knowledge datasource pointed at the copy."""
+    shutil.copytree(template, root)
+    store_path = root / "ontology.db"
+    knowledge = (root / "knowledge.sqlite").resolve()
+    con = sqlite3.connect(store_path)
+    try:
+        with con:
+            con.execute("UPDATE datasource SET url = ? WHERE name = ?", (f"sqlite:///{knowledge}", KNOWLEDGE_DS))
+    finally:
+        con.close()
+    settings = replace(
+        Settings.from_env(), home=root, store_path=store_path, token=None, vault=None,
+        allow_datasource_tools=True, semantic_search=semantic,
+    )
+    if model:
+        settings = replace(settings, embedding_model=model)
+    svc = OntologyService(settings)
+    if semantic and embedder is not None:
+        svc.vectors._embedder = embedder
+        svc.vectors._model_name = embedder.model_name
+    return svc
+
+
 def run_semantic_benchmark(
     tasks_path: Path = DEFAULT_TASKS_PATH,
     *,
@@ -869,13 +1011,17 @@ def run_semantic_benchmark(
     iterations: int = 3,
     embedder: Any = None,
     model: str | None = None,
+    vectors: Path | None = None,
 ) -> dict[str, Any]:
     """Compare lexical-only and hybrid search on the semantic task set.
 
     ``model`` picks the fastembed model (a name or alias such as ``mpnet``; default: the
     configured one) and the hybrid results record its cosine floor, load time and disk size.
-    ``embedder`` replaces the fastembed model (tests use a deterministic stub). Raises
-    RuntimeError when hybrid search is unavailable (the ``semantic`` extra is missing).
+    ``embedder`` replaces the fastembed model (tests use a deterministic stub). ``vectors`` is a
+    file that keeps the document vectors between runs (see KeptVectors): the hybrid mode embeds
+    only the texts it does not hold, so ``cold_pass_ms`` leaves out the reused ones, and
+    ``kept_vectors`` in its result counts both. Raises RuntimeError when hybrid search is
+    unavailable (the ``semantic`` extra is missing).
     """
     spec = json.loads(Path(tasks_path).read_text(encoding="utf-8"))
     tasks_spec = spec["semantic_search"]
@@ -885,21 +1031,26 @@ def run_semantic_benchmark(
     with tempfile.TemporaryDirectory(prefix="aom-bench-sem-") as tmp:
         tmp_path = Path(tmp)
         demo_db = build_demo_database(tmp_path / "demo.sqlite", seed=int(spec.get("seed", 7)))
+        # Scan the demo, save the Terms and seed the knowledge store once; each mode opens a copy.
+        # Vectors are synced by each mode's first search, so the template needs no model (AOM-128).
+        template = _prepare_semantic_template(tmp_path / "template", demo_db, spec["setup"])
         for mode in SEMANTIC_MODES:
-            svc, _ = _make_service(tmp_path / mode, demo_db, semantic=mode == "hybrid", embedder=embedder, model=model)
+            svc = _open_store_copy(template, tmp_path / mode, semantic=mode == "hybrid", embedder=embedder, model=model)
             if mode == "hybrid" and not svc.vectors.is_available():
                 raise RuntimeError(
                     "Hybrid search is unavailable: "
                     + str(svc.semantic_status().get("reason"))
                     + ". Install with `uv sync --extra semantic`."
                 )
+            kept = None
+            if mode == "hybrid" and vectors is not None:
+                kept = svc.vectors._embedder = KeptVectors(svc.vectors._get_embedder(), vectors)
             load_ms = 0.0
             if mode == "hybrid" and embedder is None:
                 # Load (and download on first use) the model outside the timed passes.
                 t0 = time.perf_counter()
                 svc.vectors.similarities("warm up", ["model"])
                 load_ms = (time.perf_counter() - t0) * 1000.0
-            _apply_setup(svc, spec["setup"])
             logger.info("semantic benchmark: running %d tasks in %s mode", len(tasks_spec), mode)
             modes[mode] = _eval_semantic_mode(svc, tasks_spec, warmup=warmup, iterations=iterations)
             if spec.get("answerable_semantic"):
@@ -913,6 +1064,9 @@ def run_semantic_benchmark(
                 modes[mode]["model_load_ms"] = round(load_ms, 1)
                 disk = model_disk_bytes(svc.vectors.model_name, svc.settings.embedding_cache_dir)
                 modes[mode]["model_disk_mb"] = round(disk / 1e6, 1) if disk is not None else None
+            if kept is not None:
+                kept.save()
+                modes[mode]["kept_vectors"] = {"reused": kept.reused, "embedded": kept.embedded}
 
     lex, hyb = modes["lexical"], modes["hybrid"]
     key = f"recall_at_{SEMANTIC_RECALL_K}"
@@ -1389,6 +1543,9 @@ def _format_semantic_text(sem: dict[str, Any]) -> str:
             f"  - model    floor={h.get('min_similarity')}  answerable margin={h.get('answerable_margin')}  load={h['model_load_ms']:.0f}ms  "
             f"disk={h.get('model_disk_mb') if h.get('model_disk_mb') is not None else '?'}MB"
         )
+    if h.get("kept_vectors"):
+        kv = h["kept_vectors"]
+        lines.append(f"  - vectors  reused={kv['reused']}  embedded={kv['embedded']}  (cold leaves out the reused ones)")
     d = sem["delta"]
     lines.append(
         f"  - delta    recall@{sem['recall_k']} {d[key]:+.4f}  mrr {d['mrr']:+.4f}  p50 {d['p50_ms']:+.3f}ms"
@@ -1595,6 +1752,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Embedding model for --semantic: a fastembed name or alias (minilm, mpnet). Default: AUTO_ONTOLOGY_EMBEDDING_MODEL or MiniLM.",
     )
+    parser.add_argument(
+        "--semantic-vectors",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="For --semantic: keep the document vectors in FILE between runs and embed only texts it does not hold "
+        "(checked by content hash and model). The hybrid cold pass then leaves out the reused vectors.",
+    )
     parser.add_argument("--format", choices=("text", "markdown", "json"), default="text", help="Output format.")
     parser.add_argument(
         "--summary-file",
@@ -1662,7 +1827,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.semantic:
         try:
             result["semantic_search"] = run_semantic_benchmark(
-                args.tasks, warmup=args.warmup, iterations=args.iterations, model=args.embedding_model
+                args.tasks, warmup=args.warmup, iterations=args.iterations, model=args.embedding_model,
+                vectors=args.semantic_vectors,
             )
         except RuntimeError as exc:
             logger.error("semantic benchmark failed: %s", exc)
