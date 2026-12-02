@@ -34,6 +34,7 @@ from .datasources import (
     short_error,
     sqlglot_dialect,
 )
+from .naming import id_base
 from .profiling import (
     EMPTY_PROFILE,
     LOW_CARDINALITY_MAX,
@@ -209,6 +210,29 @@ def _is_text_column(c: dict[str, Any]) -> bool:
     """A column whose values a name in a question could plausibly match: what _value_hits probes."""
     declared = (c.get("data_type") or "").lower()
     return bool(declared) and any(k in declared for k in ("char", "text", "string", "clob", "enum"))
+
+
+# The longest value the index keeps. A column holding anything longer is not indexed at all, so a
+# value is never hidden from both the local match and the remote probe.
+VALUE_INDEX_MAX_LENGTH = 60
+
+
+def _indexable_column(c: dict[str, Any], stats: dict[str, Any], row_count: Any, index_max: int) -> bool:
+    """Whether the value index can hold this column, matching the filters _value_hits applies."""
+    if not _is_text_column(c) or c.get("format") or id_base(c["name"]) is not None:
+        return False
+    distinct = stats.get("distinct_in_sample")
+    if not distinct:
+        return False  # unknown, or every sampled value was NULL
+    # A unique column is a lookup table's name column when the table is small, and a large table's
+    # key otherwise; the row count tells them apart without a probe.
+    if stats.get("is_unique") and row_count is not None and row_count > index_max:
+        return False
+    return distinct <= index_max or bool(stats.get("value_set_complete"))
+
+
+def _indexable_values(values: list[Any]) -> bool:
+    return all(isinstance(v, str) and len(v) <= VALUE_INDEX_MAX_LENGTH for v in values)
 
 
 class Scanner:
@@ -1095,6 +1119,7 @@ class Scanner:
                 )
                 values = [r[0] for r in rows]
                 if len(values) <= LOW_CARDINALITY_MAX:
+                    column_stats["distinct_values"] = values
                     merged = list(column_stats["sample_values"])
                     for value in values:
                         if value not in merged and not (isinstance(value, str) and len(value) > 60):
@@ -1110,31 +1135,28 @@ class Scanner:
         by_name = {c["name"]: c for c in columns}
         for name, column_stats in stats.items():
             column = by_name.get(name)
-            if column is None or name in pii or not _is_text_column(column) or column_stats.get("is_unique"):
-                column_stats["index_values"] = None
+            column_stats["index_values"] = None
+            if column is None or name in pii:
+                continue
+            if not _indexable_column(column, column_stats, row_count, self.value_index_max):
                 continue
             if column_stats.get("value_set_complete"):
-                values = column_stats.get("sample_values") or []
-                column_stats["index_values"] = [v for v in values if isinstance(v, str)]
+                values = column_stats.get("distinct_values")
+            else:
+                try:
+                    quoted = quote_ident(name)
+                    rows = self._run(
+                        ds,
+                        f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL "
+                        f"LIMIT {self.value_index_max + 1}",
+                    )
+                    found = [r[0] for r in rows]
+                except Exception:  # noqa: BLE001
+                    found = None
+                values = found if found is not None and len(found) <= self.value_index_max else None
+            if values is None or not _indexable_values(values):
                 continue
-            distinct = column_stats.get("distinct_in_sample")
-            if distinct is None or distinct > self.value_index_max:
-                column_stats["index_values"] = None
-                continue
-            try:
-                quoted = quote_ident(name)
-                rows = self._run(
-                    ds,
-                    f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL "
-                    f"LIMIT {self.value_index_max + 1}",
-                )
-                values = [r[0] for r in rows]
-                if len(values) <= self.value_index_max:
-                    column_stats["index_values"] = [v for v in values if isinstance(v, str)]
-                else:
-                    column_stats["index_values"] = None
-            except Exception:  # noqa: BLE001
-                column_stats["index_values"] = None
+            column_stats["index_values"] = values
         return _Probe(stats, row_count, [], True)
 
     def _commit_probe(self, table: dict[str, Any], probe: _Probe) -> None:

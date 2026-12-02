@@ -131,3 +131,122 @@ def test_the_index_settings_are_read_and_clamped(monkeypatch):
     settings = Settings.from_env()
     assert settings.value_index_max == 1000
     assert settings.value_index_max_age_days == 1
+
+
+def _service_with(tmp_path, path, create_sql, rows, term_columns, settings_kwargs=None):
+    con = sqlite3.connect(path)
+    con.execute(create_sql)
+    marks = ", ".join("?" for _ in rows[0])
+    con.executemany(f"INSERT INTO items VALUES ({marks})", rows)
+    con.commit()
+    con.close()
+    home = tmp_path / "home"
+    settings = replace(
+        Settings.from_env(), home=home, store_path=home / "ontology.db", token=None, vault=None,
+        profile_sample_rows=200, **(settings_kwargs or {}),
+    )
+    svc = OntologyService(settings)
+    svc.add_datasource("items", f"sqlite:///{path}")
+    svc.save_table_terms("items", [{
+        "name": "Item", "description": "One item.",
+        "columns": [{"column": c, "display_name": c} for c in term_columns],
+    }])
+    return svc
+
+
+def test_a_lookup_tables_unique_name_column_is_indexed(modeled):
+    """A small dimension table's name column is unique, and it is exactly what a question names."""
+    ds = modeled.ds()
+    tables = {t["name"]: t for t in modeled.store.tables(ds["id"])}
+    columns = {c["name"]: c for c in modeled.store.columns(tables["cities"]["id"])}
+
+    assert columns["city_name"]["is_unique"] == 1
+    assert columns["city_name"]["value_index_complete"] == 1
+    assert modeled.store.column_values([columns["city_name"]["id"]])
+
+
+def test_the_demo_resolves_names_that_live_in_lookup_tables(modeled):
+    result = modeled.check_answerable(
+        "Sales of Cycling Gloves in Colorado and Seattle", ["Cycling Gloves", "Colorado", "Seattle"]
+    )
+
+    assert {e["entity"]: e["state"] for e in result["entities"]} == {
+        "Cycling Gloves": "covered_by_value", "Colorado": "covered_by_value", "Seattle": "covered_by_value",
+    }
+
+
+def test_a_negative_lookup_sends_no_query_when_every_candidate_is_indexed(tmp_path, monkeypatch):
+    svc = _service(tmp_path, tmp_path / "items.sqlite")
+    svc.scan_datasource("items")
+
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return []
+
+    monkeypatch.setattr(svc, "_run", counting)
+    assert svc._value_hits(svc.ds(), "totally absent phrase", [8]) == []
+    assert calls == []
+
+
+def test_a_column_holding_a_too_long_value_is_not_indexed(tmp_path):
+    long_value = "x" * 74
+    svc = _service_with(
+        tmp_path, tmp_path / "items.sqlite",
+        "CREATE TABLE items (item_id INTEGER PRIMARY KEY, label TEXT)",
+        [(i, long_value if i == 0 else f"value {i}") for i in range(5)],
+        ["label"],
+    )
+    svc.scan_datasource("items")
+
+    label = _column(svc, "label")
+    assert label["value_index_complete"] == 0
+    assert svc.store.column_values([label["id"]]) == {}
+
+
+def test_a_column_of_oversized_values_is_not_indexed(tmp_path):
+    big = "y" * 24_000
+    svc = _service_with(
+        tmp_path, tmp_path / "items.sqlite",
+        "CREATE TABLE items (item_id INTEGER PRIMARY KEY, label TEXT)",
+        [(i, f"{big}{i}") for i in range(30)],
+        ["label"],
+    )
+    svc.scan_datasource("items")
+
+    label = _column(svc, "label")
+    assert label["value_index_complete"] == 0
+    assert svc.store.column_values([label["id"]]) == {}
+
+
+def test_columns_the_value_lookup_ignores_are_not_indexed(tmp_path):
+    svc = _service_with(
+        tmp_path, tmp_path / "items.sqlite",
+        "CREATE TABLE items (item_id INTEGER PRIMARY KEY, hire_date TEXT, customer_id TEXT, empty TEXT)",
+        [(i, f"2026-0{1 + i % 9}-01", f"c{i % 3}", None) for i in range(40)],
+        ["hire_date", "customer_id", "empty"],
+    )
+    svc.scan_datasource("items")
+
+    for name in ("hire_date", "customer_id", "empty"):
+        column = _column(svc, name)
+        assert column["value_index_complete"] == 0, name
+        assert svc.store.column_values([column["id"]]) == {}, name
+
+
+def test_a_stale_catalog_keeps_the_remote_budget(modeled, monkeypatch):
+    """Without a trusted index the lookup must keep the probes it had before the index existed."""
+    ds = modeled.ds()
+    stale = (datetime.now(UTC) - timedelta(days=30)).replace(microsecond=0).isoformat()
+    modeled.store.update("datasource", ds["id"], {"scanned_at": stale})
+
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return []
+
+    monkeypatch.setattr(modeled, "_run", counting)
+    assert modeled._value_hits(modeled.ds(), "absent phrase", [8]) == []
+    assert len(calls) > 8

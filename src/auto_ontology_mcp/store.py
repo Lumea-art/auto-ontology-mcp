@@ -651,6 +651,7 @@ class Store:
             SELECT a.*, tm.name AS term_name, tm.status AS term_status,
                    c.name AS column_name, c.data_type, c.table_id, c.sample_values,
                    c.format, c.value_set_complete, c.is_unique, c.list_separator, c.pii,
+                   c.value_index_complete, t.profiled_at AS table_profiled_at,
                    t.name AS table_name, t.schema_name AS schema_name
             FROM column_attribute a
             JOIN term tm ON tm.id = a.term_id

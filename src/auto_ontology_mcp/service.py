@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import difflib
 import json
-from datetime import UTC, datetime
 import logging
 import time
 from collections import defaultdict
+from datetime import UTC, datetime
 from typing import Any
 
 import yaml
@@ -102,6 +102,12 @@ def _tags_by_name(ds: dict[str, Any]) -> bool:
 # The prepared documents cost about 0.9 KB per field (measured at 20,000 documents). A cache entry
 # is kept below this size, so a large catalog is rebuilt per call rather than held in memory.
 DOCS_CACHE_MAX_FIELDS = 20_000
+
+
+# How many remote probes a value lookup may send when the local index cannot answer (a stale
+# catalog, or a store that has not been re-scanned since the index was added): the budget this
+# path had before the index existed.
+REMOTE_ONLY_BUDGET = 60
 
 
 class OntologyService:
@@ -2127,11 +2133,15 @@ class OntologyService:
         # columns whose values are not indexed, or for a catalog too old to trust.
         indexed = self._value_index_fresh(ds)
         if indexed:
-            found = self._local_value_hits(candidates, words)
+            found = self._local_value_hits(ds, candidates, words)
             if found:
                 return found[:3]
+        else:
+            # A catalog too old to trust the index answers from the database: keep the budget these
+            # probes had before the index existed, or coverage shrinks exactly when it cannot help.
+            budget[0] = max(budget[0], REMOTE_ONLY_BUDGET)
         for a in candidates:
-            if indexed and a.get("value_index_complete"):
+            if indexed and a.get("value_index_complete") and self._column_index_fresh(ds, a):
                 continue  # every value it holds was in the index, and none of them matched
             if budget[0] <= 0 or len(found) >= 3:
                 break
@@ -2150,22 +2160,37 @@ class OntologyService:
                 found.append({"term": a["term_name"], "attribute": a["display_name"], "column": f"{a['table_name']}.{a['column_name']}", "values": [r[0] for r in rows]})
         return found
 
-    def _value_index_fresh(self, ds: dict[str, Any]) -> bool:
-        """Whether the catalog is young enough for the local value index to be trusted."""
-        scanned = ds.get("scanned_at")
-        if not scanned:
+    def _fresh_since(self, stamp: Any) -> bool:
+        if not stamp:
             return False
         try:
-            when = datetime.fromisoformat(str(scanned))
+            when = datetime.fromisoformat(str(stamp))
         except ValueError:
             return False
         if when.tzinfo is None:
             when = when.replace(tzinfo=UTC)
         return (datetime.now(UTC) - when).total_seconds() <= self.settings.value_index_max_age_days * 86400
 
-    def _local_value_hits(self, candidates: list[dict[str, Any]], words: list[str]) -> list[dict[str, Any]]:
+    def _value_index_fresh(self, ds: dict[str, Any]) -> bool:
+        """Whether the catalog is young enough for the local value index to be trusted."""
+        return self._fresh_since(ds.get("scanned_at"))
+
+    def _column_index_fresh(self, ds: dict[str, Any], attribute: dict[str, Any]) -> bool:
+        """A filtered scan profiles some tables and not others, so the table's own stamp wins."""
+        return self._fresh_since(attribute.get("table_profiled_at") or ds.get("scanned_at"))
+
+    def _local_value_hits(
+        self, ds: dict[str, Any], candidates: list[dict[str, Any]], words: list[str]
+    ) -> list[dict[str, Any]]:
         """The candidates whose indexed values contain every word, in candidate order."""
-        indexed = self.store.column_values([a["column_id"] for a in candidates])
+        usable = [
+            a["column_id"]
+            for a in candidates
+            if a.get("value_index_complete") and self._column_index_fresh(ds, a)
+        ]
+        if not usable:
+            return []
+        indexed = self.store.column_values(usable)
         found: list[dict[str, Any]] = []
         for a in candidates:
             stored = indexed.get(a["column_id"]) or []

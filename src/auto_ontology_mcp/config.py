@@ -106,7 +106,7 @@ class Settings:
     answerability check can match a stored name without a LIKE sweep over the connected database."""
 
     value_index_max_age_days: int = 7
-    """How old the catalog may be before the value index is trusted (AUTO_ONTOLOGY_VALUE_INDEX_MAX_AGE_DAYS).
+    """How old the catalog may be while the value index is trusted (AUTO_ONTOLOGY_VALUE_INDEX_MAX_AGE_DAYS).
     Past it, the remote probe answers instead, because rows may have changed since the scan."""
 
     scan_workers: int = 1
