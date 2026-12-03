@@ -219,7 +219,7 @@ VALUE_INDEX_MAX_LENGTH = 60
 
 def _indexable_column(c: dict[str, Any], stats: dict[str, Any], row_count: Any, index_max: int) -> bool:
     """Whether the value index can hold this column, matching the filters _value_hits applies."""
-    if not _is_text_column(c) or c.get("format") or id_base(c["name"]) is not None:
+    if not _is_text_column(c) or stats.get("format") or id_base(c["name"]) is not None:
         return False
     distinct = stats.get("distinct_in_sample")
     if not distinct:

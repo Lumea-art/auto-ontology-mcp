@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import yaml
@@ -104,10 +104,14 @@ def _tags_by_name(ds: dict[str, Any]) -> bool:
 DOCS_CACHE_MAX_FIELDS = 20_000
 
 
-# How many remote probes a value lookup may send when the local index cannot answer (a stale
-# catalog, or a store that has not been re-scanned since the index was added): the budget this
-# path had before the index existed.
+# Remote probes a value lookup may send in one question. The small numbers apply only when the
+# local index can answer for the catalog as it stands; otherwise the budget is what this path had
+# before the index existed, so a stale catalog or a store scanned by an earlier version never
+# answers worse than it used to.
+VALUE_PROBE_BUDGET = 8
+SEARCH_VALUE_BUDGET = 6
 REMOTE_ONLY_BUDGET = 60
+SEARCH_REMOTE_ONLY_BUDGET = 40
 
 
 class OntologyService:
@@ -1584,7 +1588,7 @@ class OntologyService:
         hits = self._search(ds, query, kinds=[k for k in kinds if k != "value"] if kinds else None, limit=max(1, min(limit, 50)))
         # Records are searched by their stored text in the knowledge store (and elsewhere on request).
         if (kinds is None and self.knowledge.is_knowledge(ds)) or (kinds and "value" in kinds):
-            for v in self._value_hits(ds, query, [6]):
+            for v in self._value_hits(ds, query, [self._value_budget(ds, SEARCH_VALUE_BUDGET)]):
                 hits.append({"kind": "value", "term": v["term"], "attribute": v["attribute"], "column": v["column"], "values": v["values"]})
         out: dict[str, Any] = {
             "datasource": ds["name"],
@@ -1920,7 +1924,7 @@ class OntologyService:
             entities = [t for t in dict.fromkeys(tokens(question)) if t not in QUESTION_WORDS][:6]
         results = []
         covered = 0.0
-        value_budget = [8]  # remote probes across the whole question, after the local index
+        value_budget = [self._value_budget(ds, VALUE_PROBE_BUDGET)]  # shared by every entity of the question
         for ent in entities:
             found = self._search(
                 ds, ent, kinds=["term", "attribute", "sql_attribute", "glossary", "table"], limit=6, docs=docs,
@@ -2136,10 +2140,6 @@ class OntologyService:
             found = self._local_value_hits(ds, candidates, words)
             if found:
                 return found[:3]
-        else:
-            # A catalog too old to trust the index answers from the database: keep the budget these
-            # probes had before the index existed, or coverage shrinks exactly when it cannot help.
-            budget[0] = max(budget[0], REMOTE_ONLY_BUDGET)
         for a in candidates:
             if indexed and a.get("value_index_complete") and self._column_index_fresh(ds, a):
                 continue  # every value it holds was in the index, and none of them matched
@@ -2159,6 +2159,38 @@ class OntologyService:
             if rows:
                 found.append({"term": a["term_name"], "attribute": a["display_name"], "column": f"{a['table_name']}.{a['column_name']}", "values": [r[0] for r in rows]})
         return found
+
+    def _value_budget(self, ds: dict[str, Any], small: int) -> int:
+        """The remote probes one question may send here.
+
+        The small budget assumes the local index can answer for the catalog as it stands: some
+        column is indexed, and no table was profiled past its age. Otherwise the question gets the
+        budget this path had before the index existed, so an old store or a filtered scan does not
+        answer worse than it used to.
+        """
+        cutoff = (datetime.now(UTC) - timedelta(days=self.settings.value_index_max_age_days)).replace(
+            microsecond=0
+        ).isoformat()
+        counts = self.store.one(
+            """
+            SELECT
+                SUM(CASE WHEN c.value_index_complete = 1 AND COALESCE(t.profiled_at, d.scanned_at) >= ?
+                         THEN 1 ELSE 0 END) AS usable,
+                SUM(CASE WHEN COALESCE(t.profiled_at, d.scanned_at) IS NULL
+                          OR COALESCE(t.profiled_at, d.scanned_at) < ? THEN 1 ELSE 0 END) AS stale
+            FROM catalog_column c
+            JOIN catalog_table t ON t.id = c.table_id
+            JOIN datasource d ON d.id = t.datasource_id
+            WHERE t.datasource_id = ?
+            """,
+            (cutoff, cutoff, ds["id"]),
+        )
+        usable = (counts or {}).get("usable") or 0
+        stale = (counts or {}).get("stale") or 0
+        return small if usable and not stale else self._remote_only_budget(small)
+
+    def _remote_only_budget(self, small: int) -> int:
+        return SEARCH_REMOTE_ONLY_BUDGET if small == SEARCH_VALUE_BUDGET else REMOTE_ONLY_BUDGET
 
     def _fresh_since(self, stamp: Any) -> bool:
         if not stamp:

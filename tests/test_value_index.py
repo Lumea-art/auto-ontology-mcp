@@ -227,26 +227,70 @@ def test_columns_the_value_lookup_ignores_are_not_indexed(tmp_path):
         [(i, f"2026-0{1 + i % 9}-01", f"c{i % 3}", None) for i in range(40)],
         ["hire_date", "customer_id", "empty"],
     )
-    svc.scan_datasource("items")
-
+    # add_datasource already scanned once: this is the first profile, where the catalog row's own
+    # format column is still NULL and only the fresh stats know the column holds dates.
     for name in ("hire_date", "customer_id", "empty"):
         column = _column(svc, name)
         assert column["value_index_complete"] == 0, name
         assert svc.store.column_values([column["id"]]) == {}, name
 
 
-def test_a_stale_catalog_keeps_the_remote_budget(modeled, monkeypatch):
-    """Without a trusted index the lookup must keep the probes it had before the index existed."""
+def _age(modeled, days: int = 30) -> str:
+    stale = (datetime.now(UTC) - timedelta(days=days)).replace(microsecond=0).isoformat()
     ds = modeled.ds()
-    stale = (datetime.now(UTC) - timedelta(days=30)).replace(microsecond=0).isoformat()
+    with modeled.store.tx() as con:
+        con.execute("UPDATE catalog_table SET profiled_at = ? WHERE datasource_id = ?", (stale, ds["id"]))
     modeled.store.update("datasource", ds["id"], {"scanned_at": stale})
+    return stale
 
+
+def _counting(modeled, monkeypatch):
     calls = []
 
-    def counting(*args, **kwargs):
-        calls.append(args)
+    def counting(ds, sql, max_rows=None):
+        calls.append(sql)
         return []
 
     monkeypatch.setattr(modeled, "_run", counting)
-    assert modeled._value_hits(modeled.ds(), "absent phrase", [8]) == []
-    assert len(calls) > 8
+    return calls
+
+
+def test_a_stale_catalog_spends_one_budget_across_the_question(modeled, monkeypatch):
+    """Six absent entities share the pre-index budget of 60 probes, not 60 each."""
+    _age(modeled)
+    calls = _counting(modeled, monkeypatch)
+
+    result = modeled.check_answerable("Anything about " + " ".join(f"zzz{i}" for i in range(1, 7)),
+                                      [f"zzz{i}" for i in range(1, 7)])
+
+    assert result["entities"], "the entities were checked"
+    assert 8 < len(calls) <= 60
+
+
+def test_a_store_scanned_before_the_index_keeps_the_old_budget(modeled, monkeypatch):
+    """An index that has never been built must answer exactly like main did."""
+    ds = modeled.ds()
+    with modeled.store.tx() as con:
+        con.execute("UPDATE catalog_column SET value_index_complete = 0 WHERE table_id IN "
+                    "(SELECT id FROM catalog_table WHERE datasource_id = ?)", (ds["id"],))
+        con.execute("DELETE FROM catalog_column_value")
+
+    result = modeled.check_answerable("Sales of Cycling Gloves in Colorado and Seattle",
+                                      ["Cycling Gloves", "Colorado", "Seattle"])
+
+    assert {e["entity"]: e["state"] for e in result["entities"]} == {
+        "Cycling Gloves": "covered_by_value", "Colorado": "covered_by_value", "Seattle": "covered_by_value",
+    }
+
+
+def test_a_filtered_scan_does_not_make_the_other_tables_worse(modeled):
+    """Re-reading one table leaves the rest past their age, so the question keeps the old budget."""
+    _age(modeled)
+    modeled.scan_datasource("demo", tables=["orders"])
+
+    result = modeled.check_answerable("Sales of Cycling Gloves in Colorado and Seattle",
+                                      ["Cycling Gloves", "Colorado", "Seattle"])
+
+    assert {e["entity"]: e["state"] for e in result["entities"]} == {
+        "Cycling Gloves": "covered_by_value", "Colorado": "covered_by_value", "Seattle": "covered_by_value",
+    }
