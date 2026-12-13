@@ -509,7 +509,9 @@ def containment_batch_sql(probes: Sequence[tuple[str, str, str, str]], *, trim: 
         f"SELECT {i} AS probe, total, hits FROM ({containment_sql(source, s_col, target, t_col, trim=trim, limit=limit)}) probe_{i}"
         for i, (source, s_col, target, t_col) in enumerate(probes)
     ]
-    return " UNION ALL ".join(branches) + " ORDER BY 1"
+    # No ORDER BY: the caller maps rows back by their branch index, and positional ordering
+    # makes sqlglot warn on mysql, mariadb and mssql.
+    return " UNION ALL ".join(branches)
 
 
 def _apply_containment(candidate: Candidate, total: Any, hits: Any) -> bool:
@@ -530,7 +532,11 @@ def _apply_containment(candidate: Candidate, total: Any, hits: Any) -> bool:
 
 
 def _apply_trimmed(candidate: Candidate, total: Any, hits: Any) -> None:
-    """Keep a trimmed retry when it matched more values than the plain probe did."""
+    """Keep a trimmed retry when it matched more values than the plain probe did.
+
+    The count the plain probe wrote is replaced, not kept above the trimmed one: evidence has one
+    "N/M sampled distinct values exist in the target", the final one.
+    """
     total, hits = int(total or 0), int(hits or 0)
     if hits <= (candidate.matched or 0):
         return
@@ -538,6 +544,13 @@ def _apply_trimmed(candidate: Candidate, total: Any, hits: Any) -> None:
     candidate.matched = hits
     candidate.containment = round(float(hits) / float(total), 4) if total else candidate.containment
     candidate.trimmed = True
+    updated = f"{hits}/{total} sampled distinct values exist in the target"
+    for i, reason in enumerate(candidate.reasons):
+        if reason.endswith("sampled distinct values exist in the target"):
+            candidate.reasons[i] = updated
+            break
+    else:
+        candidate.reasons.append(updated)
     candidate.reasons.append("values match only with surrounding whitespace trimmed: join on TRIM(...)")
 
 
@@ -602,7 +615,7 @@ def probe_containments(
     A batch that the database refuses is retried one candidate at a time, so a dialect that cannot
     fold the subqueries answers exactly as :func:`probe_containment` does, failures included.
     """
-    size = max(1, batch or PROBE_BATCH)
+    size = PROBE_BATCH if batch is None else max(1, batch)
     pending = list(candidates)
     trims: list[tuple[Candidate, tuple[str, str, str, str]]] = []
     while pending:
@@ -618,11 +631,7 @@ def probe_containments(
         for i, candidate in enumerate(chunk):
             row = by_index.get(i)
             if row is None:
-                # a missing branch is the same as a probe that answered nothing
-                candidate.reasons.append("source column has no non-null values to probe")
-                candidate.probe_size = 0
-                candidate.matched = 0
-                continue
+                continue  # the same as a single probe that returned no rows
             if _apply_containment(candidate, row[1], row[2]):
                 trims.append((candidate, probes[i]))
     while trims:

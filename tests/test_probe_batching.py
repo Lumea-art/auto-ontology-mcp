@@ -72,9 +72,11 @@ def test_a_trimmed_match_is_found_in_a_batch(tmp_path):
     path = tmp_path / "padded.sqlite"
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE parents (code TEXT)")
-    con.execute("CREATE TABLE children (code TEXT)")
+    con.execute("CREATE TABLE padded (code TEXT)")
+    con.execute("CREATE TABLE exact (code TEXT)")
     con.executemany("INSERT INTO parents VALUES (?)", [("C001",), ("C002",)])
-    con.executemany("INSERT INTO children VALUES (?)", [("C001 ",), ("C002",)])
+    con.executemany("INSERT INTO padded VALUES (?)", [("C001 ",), ("C002",)])
+    con.executemany("INSERT INTO exact VALUES (?)", [("C001",), ("C002",)])
     con.commit()
     con.close()
 
@@ -82,22 +84,42 @@ def test_a_trimmed_match_is_found_in_a_batch(tmp_path):
         with sqlite3.connect(path) as con:
             return [list(row) for row in con.execute(sql).fetchall()]
 
-    def candidate():
+    def candidate(table):
         return inference.Candidate(
-            source={"id": "c1", "name": "code", "data_type": "TEXT", "table_id": "t1", "pii": False,
-                    "table": {"id": "t1", "name": "children", "schema_name": None}},
-            target={"id": "c2", "name": "code", "data_type": "TEXT", "table_id": "t2", "pii": False,
-                    "table": {"id": "t2", "name": "parents", "schema_name": None}},
+            source={"id": f"src-{table}", "name": "code", "data_type": "TEXT", "table_id": table, "pii": False,
+                    "table": {"id": table, "name": table, "schema_name": None}},
+            target={"id": "tgt", "name": "code", "data_type": "TEXT", "table_id": "parents", "pii": False,
+                    "table": {"id": "parents", "name": "parents", "schema_name": None}},
             name_score=0.9,
             role=None,
         )
 
-    single, batched = candidate(), candidate()
+    padded, exact, single = candidate("padded"), candidate("exact"), candidate("padded")
     inference.probe_containment(single, run=run, qualify=_qualified, quote=quote_ident)
-    inference.probe_containments([batched], run=run, qualify=_qualified, quote=quote_ident)
+    # One batch, two branches, and only the padded candidate needs the trimmed retry.
+    inference.probe_containments([padded, exact], run=run, qualify=_qualified, quote=quote_ident)
 
-    assert single.trimmed and single.containment == 1.0
-    assert _fields(batched) == _fields(single)
+    assert (padded.containment, padded.matched, padded.trimmed) == (1.0, 2, True)
+    assert "2/2 sampled distinct values exist in the target" in padded.reasons
+    assert not any("1/2" in reason for reason in padded.reasons), "the pre-trim count is replaced"
+    assert _fields(padded) == _fields(single)
+    assert (exact.containment, exact.matched, exact.trimmed) == (1.0, 2, False)
+    assert exact.reasons == ["2/2 sampled distinct values exist in the target"]
+
+
+def test_batch_zero_probes_one_candidate_per_statement(svc):
+    ds, candidates = _candidates(svc, limit=3)
+    calls = []
+    real, _ = _runner(svc, ds)
+
+    def run(sql):
+        calls.append(sql)
+        return real(sql)
+
+    inference.probe_containments(candidates, run=run, qualify=_qualified, quote=quote_ident, batch=0)
+
+    assert len([sql for sql in calls if "COUNT(*) AS total" in sql]) >= 3
+    assert all("UNION ALL" not in sql.upper() for sql in calls if "COUNT(*) AS total" in sql)
 
 
 def _scan_with(tmp_path, demo_path, name, batch, monkeypatch):
