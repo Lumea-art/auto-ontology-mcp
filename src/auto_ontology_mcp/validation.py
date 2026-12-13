@@ -195,6 +195,7 @@ class Validator:
         self._check_list_columns(analysis, warnings)
         if analysis.qualified:
             warnings += structure.cartesian_products(analysis.tree, self._col, self._join_hint)
+            warnings += structure.outer_join_filters(analysis.tree, self._col, self.dialect)
             warnings += structure.integer_divisions(analysis.tree, self.dialect, self._col)
             warnings += structure.vacuous_group_by(analysis.tree, self.dialect, self._col)
             warnings += structure.missing_aggregation(
