@@ -1,5 +1,7 @@
 <div align="center">
 
+# Auto Ontology MCP
+
 <img alt="Auto Ontology MCP: a semantic layer your AI assistant builds and queries. Works with Claude, Codex, OpenClaw, Hermes and any MCP client." src="docs/assets/banner.png" width="100%">
 
 <p>
@@ -45,6 +47,8 @@
 > ontology-anything extract minutes.pdf --schema store.json --known-entities store.json -f auto_ontology_mcp
 > ```
 >
+> The export keeps every rule the extractor declared, so the round trip does not lose them: `subclass_of`, `disjoint_with`, `cardinality` (`min`/`max`), `enum`, `key`, `unit`, `constraints`, `iri` and `same_as`, passed as `ontology` on `define_entity` and `save_concept`, or on a `define_entity` column (a `ref:` column is a relation type).
+>
 > **Connect groups with [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean).** It checks the mappings between several groups' ontologies in Lean and exports the checked ones as this server's tool arguments: term relations (`same_as`, `is_a`, `overlaps`, `disjoint_with`) go in through `save_concept` `relations`, and joins go in through `set_relationship` with `action: "add"` and `table.column` endpoints.
 
 > [!TIP]
@@ -58,23 +62,23 @@ Auto Ontology runs its own LLMs (NVIDIA NIM) behind a Next.js, FastAPI and Postg
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/trilogy/auto-ontology-mcp/trilogy-dark.svg">
-  <img alt="The Ontology Trilogy, chapter III of III. I Ontology Anything extracts, II Meta Ontology Lean verifies, III auto-ontology-mcp serves. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I." src="docs/trilogy/auto-ontology-mcp/trilogy-light.svg" width="100%">
+  <img alt="The Ontology Trilogy, chapter III of III. I Ontology Anything extracts, II Meta Ontology Lean verifies, III Auto Ontology MCP serves. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I." src="docs/trilogy/auto-ontology-mcp/trilogy-light.svg" width="100%">
 </picture>
 
-auto-ontology-mcp is chapter III of the Ontology Trilogy: three open projects that take a group's raw data to knowledge an AI assistant can query and cite. Each works on its own, and each reads what the others write, so together they run as one loop.
+Auto Ontology MCP is chapter III of the Ontology Trilogy: three open projects that take a group's raw data to knowledge an AI assistant can query and cite. Each works on its own, and each reads what the others write, so together they run as one loop.
 
 | | Project | What it does | Passes on |
 |:-:|---|---|---|
 | I | [Ontology Anything](https://github.com/gogoymh/ontology-anything) | Turns any file into an ontology, with the source of every fact | `property_graph` to II, `auto_ontology_mcp` records to III |
 | II | [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) | Checks the mappings between groups' ontologies, with Lean as the judge | checked mappings to III |
-| III | **auto-ontology-mcp** (this repository) | Keeps ontologies and facts in a store an AI assistant queries with checked SQL and search | schemas and known keys back to I |
+| III | **Auto Ontology MCP** (this repository) | Keeps ontologies and facts in a store an AI assistant queries with checked SQL and search | schemas and known keys back to I |
 <!-- ontology-trilogy:end -->
 
 ## Why
 
 Text-to-SQL fails quietly. The query runs, a number comes back, and nothing says it is wrong.
 
-| ❌ A model reading a raw schema | ✅ The same model with auto-ontology-mcp |
+| ❌ A model reading a raw schema | ✅ The same model with Auto Ontology MCP |
 | --- | --- |
 | Guesses which of `billing_city_id` and `delivery_city_id` "the customer's state" means | Gets the join path from reviewed relationships, with the default role and the alternatives spelled out |
 | Joins `customers.customer_id = orders.order_id` because the integers happen to overlap | `validate_sql` rejects the join and names the one the ontology knows |
@@ -590,7 +594,7 @@ uvx --from git+https://github.com/gogoymh/auto-ontology-mcp auto-ontology-mcp ad
 
 ### From a chat app, with OpenClaw or Hermes Agent
 
-[OpenClaw](https://docs.openclaw.ai) and [Hermes Agent](https://hermes-agent.nousresearch.com) are personal agents you run on your own machine or server and talk to from messaging apps. With auto-ontology-mcp registered ([setup](#quick-start)), you can send a photo from your phone and ask about it weeks later. The tools are the same; Hermes prefixes them with the server name:
+[OpenClaw](https://docs.openclaw.ai) and [Hermes Agent](https://hermes-agent.nousresearch.com) are personal agents you run on your own machine or server and talk to from messaging apps. With Auto Ontology MCP registered ([setup](#quick-start)), you can send a photo from your phone and ask about it weeks later. The tools are the same; Hermes prefixes them with the server name:
 
 ```text
 You     [photo of a receipt] lunch today
@@ -619,7 +623,10 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 | Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `save_example_query` |
 | Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
 | Share | `export_ontology`, `import_ontology` |
+| Stage and roll back | `save_golden_query`, `stage_changes` |
 | ChatGPT connectors | `search`, `fetch` |
+
+**Let an agent write on its own, and undo a bad batch.** Register a few golden queries (a read-only SQL question with the row count it must return), then wrap the batch in `stage_changes`: `begin` snapshots the ontology and knowledge stores, the agent writes mappings, records and schema with the usual tools, and `finish` runs every golden query. It commits when they all hold and the number of disputed facts has not jumped, and otherwise restores the snapshot exactly. `verify`, `commit` and `rollback` are there for doing the steps one at a time.
 
 Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Resource: `ontology://guide`. The server also sends its workflow as MCP instructions at handshake, so the model knows to check answerability and validate before it runs anything.
 
@@ -632,14 +639,14 @@ A client that only asks questions of databases someone has already modeled can s
 <!-- ontology-trilogy-figure:start -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/trilogy/auto-ontology-mcp/how-dark.svg">
-  <img alt="How auto-ontology-mcp works: you share receipts, papers, notes and screenshots, plus auto_ontology_mcp output from Ontology Anything and checked mappings from Meta Ontology Lean. The model in your MCP client (Claude Code, Codex, Cursor, VS Code, OpenClaw, Hermes, the Claude and ChatGPT apps) does every language step. The server scans, infers keys, checks answerability, validates SQL and runs it read-only, and keeps ontology.db, knowledge.sqlite with full-text search and an Obsidian vault on your machine. Connected databases are only read." src="docs/trilogy/auto-ontology-mcp/how-light.svg" width="100%">
+  <img alt="How Auto Ontology MCP works: you share receipts, papers, notes and screenshots, plus auto_ontology_mcp output from Ontology Anything and checked mappings from Meta Ontology Lean. The model in your MCP client (Claude Code, Codex, Cursor, VS Code, OpenClaw, Hermes, the Claude and ChatGPT apps) does every language step. The server scans, infers keys, checks answerability, validates SQL and runs it read-only, and keeps ontology.db, knowledge.sqlite with full-text search and an Obsidian vault on your machine. Connected databases are only read." src="docs/trilogy/auto-ontology-mcp/how-light.svg" width="100%">
 </picture>
 <!-- ontology-trilogy-figure:end -->
 
 ```mermaid
 flowchart LR
     U([You]) <--> M["Your MCP client's model<br/>Claude Code, Codex, OpenClaw,<br/>Hermes, Cursor, ...<br/>names Terms, reviews joins,<br/>extracts entities, writes SQL"]
-    M <-- "MCP<br/>stdio or HTTP" --> S["auto-ontology-mcp<br/>scans, profiles, infers keys,<br/>validates, stores, runs read-only"]
+    M <-- "MCP<br/>stdio or HTTP" --> S["Auto Ontology MCP<br/>scans, profiles, infers keys,<br/>validates, stores, runs read-only"]
     S <--> O[("ontology.db<br/>Terms, relationships,<br/>SQL attributes")]
     S <-- "validated writes" --> K[("knowledge.sqlite<br/>records, sources, passages,<br/>Term mirror, FTS5 indexes")]
     S -- "originals and pages" --> V[("Obsidian vault")]
@@ -648,7 +655,7 @@ flowchart LR
 
 Each step of Auto Ontology maps to one side of that line:
 
-| Step | NVIDIA Auto Ontology | auto-ontology-mcp |
+| Step | NVIDIA Auto Ontology | Auto Ontology MCP |
 | --- | --- | --- |
 | Schema extraction and profiling | Ingestion service | Server: `scan_datasource` |
 | Undeclared foreign keys | LLM picks candidate columns, vector search finds the target key, a SQL probe checks values | Server: name rules plus the same value probe; ambiguous cases go to the model |
