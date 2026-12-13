@@ -418,7 +418,7 @@ You can also give the model a URL and let it call `add_datasource`. Any SQLAlche
 
 From a clone, `uv sync --extra postgres` (or `mysql`, `duckdb`, `oracle`, `all`) installs the same drivers. For optional local hybrid semantic search (`fastembed` + `sqlite-vec`, no API key needed), install `--extra semantic` (or `uvx --with fastembed --with sqlite-vec ...`).
 
-The test suite runs against SQLite and PostgreSQL 17, and against Oracle when `AO_TEST_ORACLE_URL` is set. MySQL and DuckDB go through the same SQLAlchemy and sqlglot code paths but have not been tested against a live server yet.
+The test suite runs against SQLite, PostgreSQL 17 and DuckDB, and against Oracle when `AO_TEST_ORACLE_URL` is set. MySQL goes through the same SQLAlchemy and sqlglot code paths but has not been tested against a live server yet.
 
 ### Large schemas
 

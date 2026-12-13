@@ -111,7 +111,7 @@ def mask_url(url: str) -> str:
 
 # Backends whose scan covers only the connection's default schema unless schemas are named.
 # Oracle lists every database user as a schema (SYS, XDB, MDSYS, ...), so it belongs here.
-_DEFAULT_SCHEMA_ONLY = frozenset({"sqlite", "mysql", "mariadb", "oracle"})
+_DEFAULT_SCHEMA_ONLY = frozenset({"sqlite", "mysql", "mariadb", "oracle", "duckdb"})
 
 
 def _backend(backend: str | None) -> str:
