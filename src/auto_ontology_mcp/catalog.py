@@ -262,13 +262,16 @@ class _DuckDBInspector:
 
     def _where(self, name: str, schema: str | None, column: str) -> str:
         # DuckDB schemas are spelled database.schema when reflection lists them; its own catalog
-        # keeps database_name and schema_name apart.
+        # keeps database_name and schema_name apart. Without one, the current database and schema
+        # scope the query: a same-named table in another schema must not contribute rows.
         database, bare = (schema.rsplit(".", 1) if schema and "." in schema else (None, schema))
         where = f"{column} = {self._literal(name)}"
-        if bare:
-            where += f" AND schema_name = {self._literal(bare)}"
-        if database:
-            where += f" AND database_name = {self._literal(database)}"
+        where += f" AND schema_name = {self._literal(bare)}" if bare else " AND schema_name = current_schema()"
+        where += (
+            f" AND database_name = {self._literal(database)}"
+            if database
+            else " AND database_name = current_database()"
+        )
         return where
 
     # Listing still comes from SQLAlchemy: these calls read the DuckDB catalog directly and work.
@@ -280,9 +283,23 @@ class _DuckDBInspector:
         return sa.inspect(self.engine).default_schema_name
 
     def get_table_names(self, schema: str | None = None) -> list[str]:
+        if schema is None:
+            # Listing without a schema spans every schema in the database, which would read two
+            # tables of one name twice; the default scan reads the current schema only.
+            rows = self._rows(
+                "SELECT table_name FROM duckdb_tables() "
+                "WHERE schema_name = current_schema() AND database_name = current_database() AND NOT internal"
+            )
+            return [row[0] for row in rows]
         return sa.inspect(self.engine).get_table_names(schema=schema)
 
     def get_view_names(self, schema: str | None = None) -> list[str]:
+        if schema is None:
+            rows = self._rows(
+                "SELECT view_name FROM duckdb_views() "
+                "WHERE schema_name = current_schema() AND database_name = current_database() AND NOT internal"
+            )
+            return [row[0] for row in rows]
         return sa.inspect(self.engine).get_view_names(schema=schema)
 
     def get_columns(self, table: str, schema: str | None = None) -> list[dict[str, Any]]:
@@ -323,6 +340,7 @@ class _DuckDBInspector:
             referred_schema = None
             if "." in referred_table:
                 referred_schema, referred_table = referred_table.rsplit(".", 1)
+                referred_schema = referred_schema.strip('"')
             constrained = list(columns or [])
             if not constrained:
                 found = re.search(r"\(([^)]*)\)\s*REFERENCES", text or "", re.IGNORECASE)

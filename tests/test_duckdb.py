@@ -39,6 +39,7 @@ def duck_file(tmp_path_factory) -> Path:
     con.execute("CREATE VIEW v_orders AS SELECT order_id, status, customer_id FROM orders")
     con.execute("COMMIT")
     con.close()
+    src.close()
     return path
 
 
@@ -107,3 +108,21 @@ def test_duckdb_reads_view_definitions(duck_svc):
     view = tables["v_orders"]
     assert view["table_type"] == "view"
     assert ["", "orders"] in (view.get("view_sources") or [])
+
+def test_a_same_named_table_in_another_schema_is_not_mixed_in(settings, tmp_path):
+    """The catalog queries read the current schema only, not every table with that name."""
+    path = tmp_path / "two_schemas.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT)")
+    con.execute("INSERT INTO orders VALUES (1, 'Delivered')")
+    con.execute("CREATE SCHEMA staging")
+    con.execute("CREATE TABLE staging.orders (order_id INTEGER, staging_only TEXT)")
+    con.execute("INSERT INTO staging.orders VALUES (1, 'x')")
+    con.close()
+
+    svc = OntologyService(settings)
+    svc.add_datasource("shop", f"duckdb:///{path}")
+
+    table = next(t for t in svc.store.tables(svc.ds()["id"]) if t["name"] == "orders")
+    assert [c["name"] for c in svc.store.columns(table["id"])] == ["order_id", "status"]
+    assert table["pk"] == ["order_id"]
