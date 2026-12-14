@@ -470,6 +470,227 @@ def cartesian_products(tree: exp.Expression, lookup: Lookup | None = None, hint:
         out.append(message)
     return out
 
+
+# --------------------------------------------------------------- NULL semantics
+# Two ways SQL that runs fine loses rows to NULL: NOT IN over a subquery that returns a NULL is
+# never true, and a negative filter (<>, NOT IN, NOT LIKE) is not true for a NULL. Judged from the
+# stored profile (null_fraction, holds_no_value), the declared nullability and the primary key: no
+# probe. (Outer-join WHERE filters are handled by outer_join_filters below.)
+_NULL_TOLERANT = (exp.Is, exp.Coalesce, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Case, exp.If)
+
+
+def _unparen(node: exp.Expression) -> exp.Expression:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
+def _negated(node: exp.Expression) -> tuple[exp.Expression, bool]:
+    """*node* without parentheses and a leading NOT, and whether a NOT (or NOT LIKE) was there."""
+    node = _unparen(node)
+    if isinstance(node, exp.Not):
+        return _unparen(node.this), True
+    return node, bool(node.args.get("negate"))
+
+
+def _null_share(col: dict[str, Any]) -> float | None:
+    """The profiled NULL share of a column: 1.0 when it held no value at all, None when never profiled."""
+    if col.get("holds_no_value"):
+        return 1.0
+    share = col.get("null_fraction")
+    return float(share) if share is not None else None
+
+
+def _percent(share: float) -> str:
+    return "under 1%" if 0 < share < 0.01 else f"{share:.0%}"
+
+
+def _in_primary_key(col: dict[str, Any]) -> bool:
+    pk = col.get("table_pk")
+    if isinstance(pk, str):
+        try:
+            pk = json.loads(pk)
+        except ValueError:
+            return False
+    return isinstance(pk, list) and any(str(k).casefold() == col["name"].casefold() for k in pk)
+
+
+def _own_columns(node: exp.Expression, select: exp.Select) -> list[exp.Column]:
+    """Columns of *node* that this SELECT reads itself, not those of a subquery inside it."""
+    columns = [node] if isinstance(node, exp.Column) else list(node.find_all(exp.Column))
+    return [c for c in columns if c.find_ancestor(exp.Select) is select]
+
+
+def _guarded(select: exp.Select, scope: Scope) -> set[PhysicalColumn]:
+    """Columns this SELECT already tests with IS NULL or IS NOT NULL."""
+    out: set[PhysicalColumn] = set()
+    for node in select.find_all(exp.Is):
+        if node.find_ancestor(exp.Select) is select and isinstance(node.this, exp.Column):
+            if (phys := _trace(scope, node.this)) is not None:
+                out.add(phys)
+    return out
+
+
+def _subquery_rejects_nulls(select: exp.Select, scope: Scope, phys: PhysicalColumn) -> bool:
+    """Whether the subquery's WHERE keeps NULLs of *phys* out: IS NOT NULL, or any comparison on it."""
+    where = select.args.get("where")
+    if where is None:
+        return False
+    for conjunct in _conjuncts(where.this):
+        inner, negated = _negated(conjunct)
+        if isinstance(inner, exp.Is):
+            if negated and isinstance(inner.this, exp.Column) and _trace(scope, inner.this) == phys:
+                return True
+            continue
+        if conjunct.find(*_NULL_TOLERANT) is not None or isinstance(inner, exp.Or):
+            continue
+        if any(_trace(scope, c) == phys for c in _own_columns(conjunct, select)):
+            return True
+    return False
+
+
+def _where_conjunct(node: exp.Expression) -> exp.Select | None:
+    """The SELECT whose WHERE holds *node* as a top-level AND-part, or None."""
+    where = node.find_ancestor(exp.Where)
+    if where is None or not any(c is node for c in _conjuncts(where.this)):
+        return None
+    return where.parent if isinstance(where.parent, exp.Select) else None
+
+
+def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) -> tuple[list[str], list[str]]:
+    """Filters that lose rows to NULL without an error. Returns ``(errors, warnings)``."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    scopes = _scopes(tree)
+    by_select = {id(s.expression): s for s in scopes}
+    seen: set[str] = set()
+
+    def sql(node: exp.Expression) -> str:
+        return node.sql(dialect=dialect)
+
+    def report(bucket: list[str], kind: str, message: str) -> None:
+        if message in seen:
+            return
+        seen.add(message)
+        bucket.append(message)
+        logger.debug("null semantics: %s: %s", kind, message)
+
+    for scope in scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        sources: dict[str, Any] = dict(scope.sources)
+        guarded = _guarded(select, scope)
+
+        # 1. NOT IN (subquery) over a column that holds NULLs, and NOT IN (..., NULL).
+        for node in list(select.find_all(exp.In)):
+            if node.find_ancestor(exp.Select) is not select:
+                continue
+            if not (isinstance(node.parent, exp.Not) or node.args.get("negate")):
+                continue
+            whole = node.parent if isinstance(node.parent, exp.Not) else node
+            if whole.find_ancestor(exp.Where, exp.Having, exp.Join) is None:
+                continue  # NOT IN in a SELECT list yields NULL for a row, it drops none
+            outcome = "this query returns no rows" if _where_conjunct(whole) is select else "this condition is never true"
+            if any(isinstance(e, exp.Null) for e in node.expressions):
+                report(
+                    errors, "NOT IN with NULL",
+                    f"{sql(whole)} lists NULL, and x NOT IN (..., NULL) is never true, so {outcome}. Drop NULL from "
+                    f"the list; to keep rows where {sql(node.this)} is NULL, add OR {sql(node.this)} IS NULL.",
+                )
+                continue
+            query = node.args.get("query")
+            inner = _unwrap_select(query) if query is not None else None
+            sub = by_select.get(id(inner)) if inner is not None else None
+            if sub is None or len(inner.expressions) != 1:
+                continue
+            projection = inner.expressions[0].unalias()
+            if not isinstance(projection, exp.Column):
+                continue
+            phys = _trace(sub, projection)
+            col = lookup(phys) if phys else None
+            if col is None or _in_primary_key(col) or col.get("is_nullable") in (0, False):
+                continue
+            share = _null_share(col)
+            if share == 0 or _subquery_rejects_nulls(inner, sub, phys):
+                continue
+            name = f"{phys.table}.{phys.column}"
+            source = sub.sources.get(projection.table)
+            if isinstance(source, exp.Table):
+                origin = f"{source.db}.{source.name}" if source.db else source.name
+            elif isinstance(source, Scope) and projection.table in {c.alias_or_name for c in tree.find_all(exp.CTE)}:
+                origin = projection.table
+            else:
+                origin = None
+            fix = (
+                f"NOT EXISTS (SELECT 1 FROM {origin} AS s WHERE s.{projection.name} = {sql(node.this)}) "
+                f"(keep the subquery's other conditions)"
+                if origin else "NOT EXISTS with the subquery correlated on the compared column"
+            )
+            fix += f", or add WHERE {sql(projection)} IS NOT NULL to the subquery"
+            if share is None:
+                report(
+                    warnings, "NOT IN over a nullable column",
+                    f"{sql(node.this)} NOT IN (SELECT {sql(projection)} ...): {name} is declared nullable, and once "
+                    f"the subquery returns a single NULL, NOT IN is never true and {outcome}. Write {fix}.",
+                )
+            else:
+                report(
+                    errors, "NOT IN over a column holding NULLs",
+                    f"{sql(node.this)} NOT IN (SELECT {sql(projection)} ...): {_percent(share)} of {name} is NULL, "
+                    f"so the subquery returns a NULL, NOT IN is never true and {outcome}. Write {fix}.",
+                )
+
+        where = select.args.get("where")
+        if where is None:
+            continue
+        conjuncts = list(_conjuncts(where.this))
+
+        # 2. Skip sources whose outer-join WHERE filter is already flagged by outer_join_filters,
+        #    so negative filters on that side do not emit a second warning.
+        order = _from_sources(select)
+        turned = {
+            owner
+            for _, nulls in _null_extended(select, order)
+            for conjunct in conjuncts
+            for owner in nulls
+            if _rejects(conjunct, owner, select, sources, lookup)
+        }
+
+        # 3. Negative filters that are not true for NULL: <>, !=, NOT IN (list), NOT LIKE.
+        for conjunct in conjuncts:
+            inner, negated = _negated(conjunct)
+            if isinstance(inner, exp.NEQ):
+                operand = next((side for side in (inner.left, inner.right) if isinstance(side, exp.Column)), None)
+                other = inner.right if operand is inner.left else inner.left
+                if operand is None or isinstance(other, exp.Column) or other.find(exp.Column) is not None:
+                    continue
+            elif negated and isinstance(inner, exp.In) and not inner.args.get("query"):
+                operand = inner.this
+                if any(isinstance(e, exp.Null) for e in inner.expressions):
+                    continue  # reported by check 1
+            elif negated and isinstance(inner, (exp.Like, exp.ILike)):
+                operand = inner.this
+            else:
+                continue
+            if not isinstance(operand, exp.Column) or _alias_of(operand, sources, lookup) in turned:
+                continue
+            phys = _trace(scope, operand)
+            col = lookup(phys) if phys else None
+            share = _null_share(col) if col else None
+            if not share or phys in guarded:
+                continue
+            name = f"{phys.table}.{phys.column}"
+            report(
+                warnings, "negative filter drops NULL rows",
+                f"{_percent(share)} of {name} is NULL and those rows are excluded by {sql(conjunct)}, because a "
+                f"comparison with NULL is not true. If rows with no value should count, write "
+                f"({sql(conjunct)} OR {sql(operand)} IS NULL) or compare COALESCE({sql(operand)}, '') instead; "
+                f"if excluding them is intended, add {sql(operand)} IS NOT NULL to say so.",
+            )
+    return errors, warnings
+
+
 # ------------------------------------------------ empty-result & aggregate shape
 def _from_sources(select: exp.Select) -> list[str]:
     """The sources of one scope in the order SQL associates them: FROM, then each join."""

@@ -198,6 +198,9 @@ class Validator:
             warnings += structure.outer_join_filters(analysis.tree, self._col, self.dialect)
             warnings += structure.integer_divisions(analysis.tree, self.dialect, self._col)
             warnings += structure.vacuous_group_by(analysis.tree, self.dialect, self._col)
+            null_errors, null_warnings = structure.null_semantics(analysis.tree, self.dialect, self._col)
+            errors += null_errors
+            warnings += null_warnings
             warnings += structure.missing_aggregation(
                 analysis.tree, self.dialect, {(one[1].casefold(), many[1].casefold()) for one, many in fanned}
             )
