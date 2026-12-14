@@ -121,9 +121,26 @@ SEARCH_REMOTE_ONLY_BUDGET = 40
 
 class OntologyService:
     def __init__(self, settings: Settings) -> None:
+        from .security import AccessPolicy, CredentialStore, resolve_url
+
         self.settings = settings
+        self.session_id = new_id("sess")
+        self.principal: str | None = getattr(settings, "user", None)
         self.store = Store(settings.store_path)
-        self.connections = Connections(settings.query_timeout_s, oracle_client_lib=settings.oracle_client_lib)
+        self.credentials = CredentialStore(
+            backend=getattr(settings, "credential_backend", "file"),
+            file_path=settings.store_path.parent / ".credentials.json",
+        )
+        self._access_policy = (
+            AccessPolicy.from_file(settings.access_policy_path)
+            if getattr(settings, "access_policy_path", None)
+            else None
+        )
+        self.connections = Connections(
+            settings.query_timeout_s,
+            oracle_client_lib=settings.oracle_client_lib,
+            url_resolver=lambda u: resolve_url(u, self.credentials),
+        )
         self.scanner = Scanner(
             self.store, self.connections, settings.profile_sample_rows,
             settings.scan_workers, settings.value_index_max,
@@ -2500,6 +2517,97 @@ class OntologyService:
             tbl.replace(subq)
         return cloned.sql(dialect=dialect)
 
+    def _check_access(
+        self,
+        *,
+        principal: str | None = None,
+        datasource: str | None = None,
+        tool: str | None = None,
+    ) -> None:
+        policy = getattr(self, "_access_policy", None)
+        if policy is None:
+            return
+        policy.authorize(principal or self.principal, datasource=datasource, tool=tool)
+
+    def _protect_pii_rows(
+        self,
+        ds: dict[str, Any],
+        sql: str,
+        columns: list[str],
+        rows: list[list[Any]],
+        dialect: str | None,
+        *,
+        mode: str = "mask",
+    ) -> tuple[list[list[Any]], list[str]]:
+        tagged = {c["name"].casefold() for c in self._query_columns(ds) if c.get("pii")}
+        pii_col_indices: set[int] = set()
+        if tagged:
+            try:
+                tree = guard_readonly(sql, dialect)
+                select = tree.find(exp.Select)
+                if select is not None:
+                    for idx, proj in enumerate(select.expressions):
+                        if idx >= len(columns):
+                            break
+                        if isinstance(proj, exp.Star):
+                            continue
+                        for col_expr in proj.find_all(exp.Column):
+                            if col_expr.name and col_expr.name.casefold() in tagged:
+                                pii_col_indices.add(idx)
+                                break
+            except Exception:  # noqa: BLE001
+                pass
+            for idx, col in enumerate(columns):
+                if col.casefold() in tagged:
+                    pii_col_indices.add(idx)
+        masked_indices = sorted(pii_col_indices)
+        if not masked_indices:
+            return rows, []
+        masked_names = [columns[i] for i in masked_indices]
+        if mode == "block":
+            raise OntologyError(f"Query blocked by PII result policy: output contains PII column(s) {', '.join(masked_names)}.")
+        new_rows: list[list[Any]] = []
+        for row in rows:
+            r = list(row)
+            for idx in masked_indices:
+                if r[idx] is not None:
+                    r[idx] = "[REDACTED]" if mode == "redact" else "***"
+            new_rows.append(r)
+        return new_rows, masked_names
+
+    def _extract_applied_joins(self, tree: exp.Expression) -> list[str]:
+        joins: list[str] = []
+        for join in tree.find_all(exp.Join):
+            on_expr = join.args.get("on")
+            using_expr = join.args.get("using")
+            target = join.this.sql() if join.this else ""
+            if on_expr is not None:
+                joins.append(f"JOIN {target} ON {on_expr.sql()}")
+            elif using_expr is not None:
+                joins.append(f"JOIN {target} USING ({', '.join(u.sql() for u in using_expr)})")
+            else:
+                joins.append(f"JOIN {target}")
+        return joins
+
+    def _verification_questions(
+        self,
+        ds: dict[str, Any],
+        grounding: dict[str, Any],
+        warnings: list[str],
+        disputed_warnings: list[str],
+    ) -> list[str]:
+        questions: list[str] = []
+        draft_terms = [t["term"] for t in grounding.get("terms", []) if t.get("status") != "certified"]
+        if draft_terms:
+            questions.append(
+                f"Are the definitions of draft/unreviewed term(s) {', '.join(draft_terms)} approved for reporting?"
+            )
+        if any("role" in w.lower() or "billing" in w.lower() or "delivery" in w.lower() for w in warnings):
+            questions.append("Confirm whether the default join role (e.g. delivery vs billing) matches the requested basis.")
+        if disputed_warnings:
+            questions.append("Resolve open disputed facts in the knowledge store before finalizing the report.")
+        return questions
+
     def run_sql(
         self,
         sql: str,
@@ -2507,10 +2615,18 @@ class OntologyService:
         max_rows: int = 100,
         datasource: str | None = None,
         authorized: bool = False,
+        policy: str | None = None,
+        principal: str | None = None,
     ) -> dict[str, Any]:
+        eff_policy = (policy or getattr(self.settings, "execution_policy", None) or "explore").strip().lower()
+        if eff_policy not in ("explore", "verify", "report"):
+            raise OntologyError(f"Unknown execution policy {eff_policy!r}; choose from explore, verify, report.")
         ds = self.ds(datasource)
+        self._check_access(principal=principal, datasource=ds["name"], tool="run_sql")
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
+            if eff_policy == "report":
+                authorized = True
         dialect = self.dialect(ds)
         try:
             tree = guard_readonly(sql, dialect)
@@ -2521,13 +2637,46 @@ class OntologyService:
         validator = self._validator(ds)
         # Percent-vs-fraction checks run here too (two cheap min/max probes per compared column): a model
         # that skips validate_sql still hears that 0.18 against a 0-1 rate column is 18%, not 0.18%.
-        static = validator.validate(sql, probe=False, scale=True, question=question)
+        static = validator.validate(sql, probe=(eff_policy in ("verify", "report")), scale=True, question=question)
         qid = new_id("q")
         # The query runs as written; the log keeps it without the values compared with PII columns.
         masked = mask_pii_literals(sql, self._query_columns(ds), dialect)
         logged_question = mask_text(question, masked.values)
         if masked.columns:
             logger.info("Masked PII values in the logged query %s: %s", qid, ", ".join(masked.columns))
+
+        applied_joins = self._extract_applied_joins(tree)
+        term_review_status = [
+            {"term": t["term"], "status": t.get("status", "draft")}
+            for t in static["grounding"].get("terms", [])
+        ]
+
+        if eff_policy in ("verify", "report") and not static.get("valid"):
+            self.store.insert(
+                "query_log",
+                {
+                    "id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql,
+                    "status": "blocked", "error": "; ".join(static["errors"]),
+                    "terms": [t["term"] for t in term_review_status], "executed_at": now(),
+                },
+            )
+            return {
+                "query_id": qid,
+                "datasource": ds["name"],
+                "policy": eff_policy,
+                "blocked": True,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "truncated": False,
+                "errors": list(static["errors"]),
+                "warnings": list(static["warnings"]),
+                "notes": list(static["notes"]),
+                "grounding": static["grounding"],
+                "applied_joins": applied_joins,
+                "term_review_status": term_review_status,
+                "verification_questions": self._verification_questions(ds, static["grounding"], static["warnings"], []),
+            }
 
         exec_sql = first_statement(sql.strip(), dialect)
         disputed_warnings: list[str] = []
@@ -2582,17 +2731,31 @@ class OntologyService:
                     existing_warnings=warnings,
                 )
                 warnings += [w for w in empty_warnings if w not in warnings]
+
+        rows_out = result.rows
+        pii_masked_cols: list[str] = []
+        pii_mode = getattr(self.settings, "pii_result_mode", "allow")
+        if pii_mode in ("mask", "redact", "block") and rows_out:
+            rows_out, pii_masked_cols = self._protect_pii_rows(ds, sql, result.columns, rows_out, dialect, mode=pii_mode)
+
         out: dict[str, Any] = {
             "query_id": qid,
             "datasource": ds["name"],
+            "policy": eff_policy,
+            "blocked": False,
             "columns": result.columns,
-            "rows": result.rows,
-            "row_count": len(result.rows),
+            "rows": rows_out,
+            "row_count": len(rows_out),
             "truncated": result.truncated,
             "warnings": warnings,
             "notes": static["notes"],
             "grounding": static["grounding"],
+            "applied_joins": applied_joins,
+            "term_review_status": term_review_status,
+            "verification_questions": self._verification_questions(ds, static["grounding"], warnings, disputed_warnings),
         }
+        if pii_masked_cols:
+            out["pii_masked_columns"] = pii_masked_cols
         if authorized:
             out["authorized_only"] = True
         if disputed_warnings:
@@ -2816,7 +2979,17 @@ class OntologyService:
                 self.save_example_query(e["question"], e["sql"], e.get("note"), datasource=ds["name"])
             except OntologyError as exc:
                 report["skipped"].append(f"example {e.get('question')!r}: {exc}")
-        return {"datasource": ds["name"], "imported": {k: len(v) for k, v in report.items() if k != "skipped"}, "skipped": report["skipped"]}
+        out: dict[str, Any] = {
+            "datasource": ds["name"],
+            "imported": {k: len(v) for k, v in report.items() if k != "skipped"},
+            "skipped": report["skipped"],
+        }
+        if self.knowledge.is_knowledge(ds):
+            audit = self.knowledge.audit_rules()
+            out["enforced_rules"] = audit["enforced_rules"]
+            out["stored_only_rules"] = audit["stored_only_rules"]
+            out["violating_rows"] = audit["violating_rows"]
+        return out
 
     # ===================================================== ChatGPT search/fetch
     def fetch_document(self, doc_id: str) -> dict[str, Any]:

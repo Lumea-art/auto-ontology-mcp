@@ -226,6 +226,23 @@ TOOL_GROUPS: dict[str, str] = {
     **dict.fromkeys(["save_golden_query", "stage_changes"], "model"),
 }
 
+# Purpose-built tool presets (AUTO_ONTOLOGY_TOOL_PRESET): 'readonly' excludes save_example_query and all writes.
+TOOL_PRESETS: dict[str, frozenset[str]] = {
+    "readonly": frozenset({
+        "check_readiness", "search_ontology", "get_term", "describe_table", "find_join_path",
+        "check_answerable", "get_query_context", "lookup_values", "validate_sql", "run_sql",
+        "search", "fetch", "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
+    }),
+    "answer": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer"),
+    "analyst": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer") | frozenset({
+        "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
+    }),
+    "modeler": frozenset(name for name, grp in TOOL_GROUPS.items() if grp in ("answer", "model")),
+    "knowledge": frozenset(name for name, grp in TOOL_GROUPS.items() if grp in ("answer", "knowledge")),
+    "admin": frozenset(TOOL_GROUPS.keys()),
+    "all": frozenset(TOOL_GROUPS.keys()),
+}
+
 
 def build_server(settings: Settings | None = None, service: OntologyService | None = None) -> FastMCP:
     settings = settings or Settings.from_env()
@@ -240,9 +257,19 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         website_url="https://github.com/gogoymh/auto-ontology-mcp",
     )
 
+    preset_tools: frozenset[str] | None = None
+    if getattr(settings, "tool_preset", None):
+        preset_name = settings.tool_preset
+        if preset_name not in TOOL_PRESETS:
+            raise OntologyError(f"Unknown tool preset {preset_name!r}; choose from {', '.join(sorted(TOOL_PRESETS))}.")
+        preset_tools = TOOL_PRESETS[preset_name]
+
     def tool(annotations: ToolAnnotations, **kw: Any) -> Callable[[Callable[..., Any]], Any]:
         def deco(fn: Callable[..., Any]) -> Any:
-            if TOOL_GROUPS[fn.__name__] not in settings.toolsets:
+            if preset_tools is not None:
+                if fn.__name__ not in preset_tools:
+                    return fn
+            elif TOOL_GROUPS[fn.__name__] not in settings.toolsets:
                 return fn  # not exposed; the function stays importable for tests
             return mcp.tool(annotations=annotations, **kw)(_tool_errors(fn))
 
@@ -666,9 +693,13 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         max_rows: Annotated[int, Field(ge=1, description="Maximum rows to return (>= 1; capped by the server's AUTO_ONTOLOGY_MAX_ROWS limit).")] = 100,
         datasource: DatasourceArg = None,
         authorized: Annotated[bool, Field(description="Set true to restrict knowledge-store fact tables in the query to authorized rows only.")] = False,
+        policy: Annotated[
+            Literal["explore", "verify", "report"] | None,
+            Field(description="Execution policy: 'explore' (warn only), 'verify' (block on validation errors), or 'report' (strict validation + authorized knowledge facts + review metadata)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
-        return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized)
+        return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy)
 
     @tool(WRITE_DB, title="Save a verified example SQL query")
     def save_example_query(
@@ -715,35 +746,53 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         max_rows: Annotated[int | None, Field(ge=0, description="Most rows the query may return, e.g. to catch a join that fans out.")] = None,
         datasource: DatasourceArg = None,
         delete: Annotated[bool, Field(description="Set true to permanently remove the golden query with this name.")] = False,
+        expected_values: Annotated[dict[str, Any] | list[dict[str, Any]] | None, Field(description="Expected column values for row 0 (dict) or multiple rows (list of dicts).")] = None,
+        tolerance: Annotated[float | None, Field(ge=0, description="Absolute numeric tolerance for expected_values comparisons.")] = None,
+        rel_tolerance: Annotated[float | None, Field(ge=0, description="Relative numeric tolerance (e.g. 0.01 for 1%) for expected_values.")] = None,
+        max_duplicate_rate: Annotated[float | None, Field(ge=0, le=1, description="Maximum allowed duplicate row fraction (0.0 to 1.0).")] = None,
+        duplicate_key_columns: Annotated[list[str] | None, Field(description="Key column names to check for duplicates.")] = None,
+        ledger_sql: Annotated[str | None, Field(description="Read-only ledger SQL query whose aggregate must reconcile with this query.")] = None,
+        reconcile_column: Annotated[str | None, Field(description="Column name to reconcile between sql and ledger_sql.")] = None,
+        reconcile_tolerance: Annotated[float | None, Field(ge=0, description="Absolute tolerance for ledger reconciliation.")] = None,
     ) -> dict[str, Any]:
-        """Save, update or delete a golden query: a representative read-only SQL question with its expected row count that stage_changes runs on every verify. Register a few before letting an AI write mappings, records or schema on its own; use save_example_query for confirmed answers that guide get_query_context instead. The SQL is checked to be read-only when saved; the same name updates in place."""
-        return svc.staging.save_golden_query(name, sql, expect_rows, min_rows, max_rows, datasource, delete)
+        """Save, update or delete a golden query: a representative read-only SQL question with row-count, expected value/tolerance, duplicate-rate, and ledger reconciliation assertions that stage_changes runs on every verify. Register a few before letting an AI write mappings, records or schema on its own; use save_example_query for confirmed answers that guide get_query_context instead. The SQL is checked to be read-only when saved; the same name updates in place."""
+        return svc.staging.save_golden_query(
+            name, sql, expect_rows, min_rows, max_rows, datasource, delete,
+            expected_values=expected_values, tolerance=tolerance, rel_tolerance=rel_tolerance,
+            max_duplicate_rate=max_duplicate_rate, duplicate_key_columns=duplicate_key_columns,
+            ledger_sql=ledger_sql, reconcile_column=reconcile_column, reconcile_tolerance=reconcile_tolerance,
+        )
 
     @tool(WRITE_DESTRUCTIVE, title="Stage, verify, commit or roll back changes")
     def stage_changes(
         action: Annotated[
-            Literal["begin", "verify", "commit", "rollback", "finish", "status"],
+            Literal["begin", "verify", "commit", "rollback", "finish", "status", "recover"],
             Field(description="begin (snapshot the stores), verify (run golden queries and the disputed check), commit, rollback, "
-                  "finish (verify, then commit on pass or roll back on failure), or status."),
+                  "finish (verify, then commit on pass or roll back on failure), status, or recover (after abnormal termination)."),
         ],
         label: Annotated[str | None, Field(description="With begin: what the staged batch of changes is, e.g. 'import minutes.pdf'.")] = None,
         max_disputed_increase: Annotated[
-            int | None, Field(ge=0, description="With verify or finish: how many new disputed facts are tolerated (default: 5 or half the count at begin, whichever is larger).")
+            int | None, Field(ge=0, description="With verify or finish: how many new disputed facts are tolerated (default: 0 in report policy, else 5 or half the count at begin).")
         ] = None,
-        force: Annotated[bool, Field(description="With commit: keep the changes without a passing verify.")] = False,
+        force: Annotated[bool, Field(description="With commit or recover: force commit without verify or recover a live session.")] = False,
+        owner: Annotated[str | None, Field(description="Optional owner identifier for staging ownership enforcement.")] = None,
+        exclusive: Annotated[bool, Field(description="With begin: reject writes from other sessions while staging is open.")] = False,
+        policy: Annotated[Literal["explore", "verify", "report"] | None, Field(description="With verify or finish: 'report' enforces max_disputed_increase=0.")] = None,
     ) -> dict[str, Any]:
-        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check for SQL errors and row-count violations and flags a surge of disputed facts; commit keeps the changes and rollback restores the snapshot exactly. finish does verify and then commit or rollback in one call. One staging is open at a time."""
+        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check and flags a surge of disputed facts; commit keeps the changes and rollback restores the snapshot while preserving other writers' committed rows. finish does verify and then commit or rollback in one call."""
         st = svc.staging
         if action == "begin":
-            return st.begin(label)
+            return st.begin(label, owner=owner, exclusive=exclusive)
         if action == "verify":
-            return st.verify(max_disputed_increase)
+            return st.verify(max_disputed_increase, policy=policy, owner=owner)
         if action == "commit":
-            return st.commit(force)
+            return st.commit(force, owner=owner)
         if action == "rollback":
-            return st.rollback()
+            return st.rollback(owner=owner)
+        if action == "recover":
+            return st.recover(force=force)
         if action == "finish":
-            return st.finish(max_disputed_increase)
+            return st.finish(max_disputed_increase, policy=policy, owner=owner)
         return st.status()
 
     # ------------------------------------------- ChatGPT connectors / research

@@ -58,6 +58,19 @@ jobs:
           --max-latency-ratio 2.5
           --min-latency-delta-ms 2
           --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Run governance, isolation, and E2E evaluation regression suite
+        run: >-
+          uv run pytest -q
+          tests/test_bd81898_regressions.py
+          tests/test_staging_isolation.py
+          tests/test_backup_restore.py
+          tests/test_security_and_golden.py
+          tests/test_authority_rules_presets.py
+          tests/test_grounded_and_impact.py
+          tests/test_trilogy_integration.py
+          tests/test_eval_e2e.py
+      - name: Run held-out E2E evaluation
+        run: uv run python benchmarks/eval_e2e.py
       - name: Install semantic extra
         run: uv sync --extra semantic
       # The CLI semantic test embeds the benchmark's 300 documents with the real model: 1.8-3.5s right

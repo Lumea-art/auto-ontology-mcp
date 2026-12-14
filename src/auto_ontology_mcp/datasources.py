@@ -324,9 +324,10 @@ def _cap(value: Any) -> Any:
 class Connections:
     """Caches one read-only engine per datasource."""
 
-    def __init__(self, timeout_s: int, oracle_client_lib: str | None = None) -> None:
+    def __init__(self, timeout_s: int, oracle_client_lib: str | None = None, url_resolver: Any = None) -> None:
         self.timeout_s = timeout_s
         self.oracle_client_lib = oracle_client_lib
+        self.url_resolver = url_resolver
         self._engines: dict[str, Engine] = {}
         self._lock = threading.Lock()
 
@@ -335,7 +336,9 @@ class Connections:
         with self._lock:
             engine = self._engines.get(key)
             if engine is None:
-                engine = _readonly_engine(datasource["url"], self.timeout_s, self.oracle_client_lib)
+                raw_url = datasource["url"]
+                resolved_url = self.url_resolver(raw_url) if self.url_resolver else raw_url
+                engine = _readonly_engine(resolved_url, self.timeout_s, self.oracle_client_lib)
                 self._engines[key] = engine
             return engine
 

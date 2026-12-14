@@ -1,0 +1,71 @@
+{
+  "dataset": "aom206_heldout_commerce_v1",
+  "model_adapter": "deterministic_local",
+  "generated_at": "2026-12-14T14:06:44+00:00",
+  "user_data_transmitted": false,
+  "measured_local": {
+    "auto_ontology_mcp": {
+      "time_to_first_verified_answer_ms": 198.713,
+      "numeric_accuracy": 1.0,
+      "citation_match_rate": 1.0,
+      "unanswerable_hallucination_rate": 0.0,
+      "duplicate_ingest_count": 0,
+      "post_correction_residual_error_rate": 0.0,
+      "deduplicated_on_reingest": true
+    },
+    "questions": [
+      {
+        "id": "q_ko_delivery_rev",
+        "language": "ko",
+        "kind": "answerable",
+        "direct_sql_value": null,
+        "direct_sql_correct": false,
+        "aom_value": 800.0,
+        "aom_correct": true,
+        "aom_citation_matched": true
+      },
+      {
+        "id": "q_en_billing_rev",
+        "language": "en",
+        "kind": "answerable",
+        "direct_sql_value": 400.0,
+        "direct_sql_correct": false,
+        "aom_value": 700.0,
+        "aom_correct": true,
+        "aom_citation_matched": true
+      },
+      {
+        "id": "q_ko_unanswerable_roas",
+        "language": "ko",
+        "kind": "unanswerable",
+        "direct_sql_hallucinated": true,
+        "aom_verdict": "not_answerable",
+        "aom_hallucinated": false
+      },
+      {
+        "id": "q_en_unanswerable_cac",
+        "language": "en",
+        "kind": "unanswerable",
+        "direct_sql_hallucinated": true,
+        "aom_verdict": "not_answerable",
+        "aom_hallucinated": false
+      }
+    ]
+  },
+  "simulated_baseline": {
+    "direct_sql_naive": {
+      "time_to_first_verified_answer_ms": 0.083,
+      "numeric_accuracy": 0.0,
+      "citation_match_rate": 0.0,
+      "unanswerable_hallucination_rate": 1.0,
+      "duplicate_ingest_count": 2,
+      "post_correction_residual_error_rate": 1.0
+    },
+    "note": "Deterministic local SQL baseline without ontology validation, citations, or answerability checks."
+  },
+  "not_measured": [
+    "External commercial LLM end-to-end SQL generation accuracy (supply --external-predictions to score external model runs).",
+    "Live human analyst study timings and satisfaction scores (use docs/evaluation/consent-and-rubric.md).",
+    "Production database concurrency load on external PostgreSQL/Oracle/MySQL clusters."
+  ]
+}

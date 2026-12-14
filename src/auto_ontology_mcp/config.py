@@ -142,11 +142,30 @@ class Settings:
     """Cosine floor for vector hits (AUTO_ONTOLOGY_MIN_SIMILARITY). Unset: the model's measured
     floor (0.50 for MiniLM, 0.40 for mpnet, 0.50 for any other model)."""
 
+    execution_policy: str = "explore"
+    """Default SQL execution policy (AUTO_ONTOLOGY_EXECUTION_POLICY): explore, verify, or report."""
+
+    pii_result_mode: str = "allow"
+    """How run_sql handles PII-tagged columns in returned rows (AUTO_ONTOLOGY_PII_RESULT_MODE): allow, mask, redact, or block."""
+
+    user: str | None = None
+    """Active user/principal name (AUTO_ONTOLOGY_USER) for RBAC access policy enforcement."""
+
+    access_policy_path: Path | None = None
+    """Optional JSON/YAML access policy file (AUTO_ONTOLOGY_ACCESS_POLICY) for per-user datasource/tool RBAC."""
+
+    credential_backend: str = "file"
+    """Credential store backend (AUTO_ONTOLOGY_CREDENTIAL_BACKEND): auto, macos_keychain, linux_secret_service, file, or memory."""
+
+    tool_preset: str | None = None
+    """Named tool preset (AUTO_ONTOLOGY_TOOL_PRESET): readonly, answer, analyst, modeler, knowledge, admin, or all."""
+
     @classmethod
     def from_env(cls) -> "Settings":
         home = Path(os.environ.get("AUTO_ONTOLOGY_HOME", "~/.auto-ontology-mcp")).expanduser()
         store = os.environ.get("AUTO_ONTOLOGY_STORE")
         cache = os.environ.get("AUTO_ONTOLOGY_EMBEDDING_CACHE")
+        policy_path = os.environ.get("AUTO_ONTOLOGY_ACCESS_POLICY")
         return cls(
             home=home,
             store_path=Path(store).expanduser() if store else home / "ontology.db",
@@ -170,4 +189,10 @@ class Settings:
             or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
             embedding_cache_dir=Path(cache).expanduser() if cache else None,
             min_similarity=_opt_float("AUTO_ONTOLOGY_MIN_SIMILARITY"),
+            execution_policy=(os.environ.get("AUTO_ONTOLOGY_EXECUTION_POLICY") or "explore").strip().lower(),
+            pii_result_mode=(os.environ.get("AUTO_ONTOLOGY_PII_RESULT_MODE") or "allow").strip().lower(),
+            user=os.environ.get("AUTO_ONTOLOGY_USER") or None,
+            access_policy_path=Path(policy_path).expanduser() if policy_path else None,
+            credential_backend=(os.environ.get("AUTO_ONTOLOGY_CREDENTIAL_BACKEND") or "file").strip().lower(),
+            tool_preset=(os.environ.get("AUTO_ONTOLOGY_TOOL_PRESET") or "").strip().lower() or None,
         )

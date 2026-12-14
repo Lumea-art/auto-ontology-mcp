@@ -98,8 +98,9 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_demo(args: argparse.Namespace) -> None:
-    from .demo import build_demo_database
+    from .demo import build_demo_database, run_demo_comparison
     from .demo_knowledge import remove_demo_knowledge, seed_demo_knowledge
+    from .grounded import seed_promotion_knowledge
 
     settings = _settings()
     svc = _service()
@@ -115,14 +116,24 @@ def cmd_demo(args: argparse.Namespace) -> None:
 
     path = Path(args.path).expanduser() if args.path else settings.home / "demo_retail.sqlite"
     build_demo_database(path)
-    result = {"structured": svc.add_datasource("demo", f"sqlite:///{path}", description="Synthetic retail sales database (orders, customers, products).", scan=True)}
+    result: dict = {
+        "structured": svc.add_datasource(
+            "demo", f"sqlite:///{path}", description="Synthetic retail sales database (orders, customers, products).", scan=True
+        )
+    }
     if not args.no_knowledge:
         result["unstructured"] = seed_demo_knowledge(svc)
+        if getattr(args, "promotions", False):
+            result["promotions"] = seed_promotion_knowledge(svc)
+    if getattr(args, "compare", False):
+        result["error_correction_comparison"] = run_demo_comparison(svc, "demo")
     _print(result)
     lines = [
         "",
         f"Structured demo:   datasource 'demo' ({path}). Ask your assistant to build its ontology (the 'build_ontology' prompt), then ask questions.",
     ]
+    if getattr(args, "compare", False):
+        lines.append(f"Join comparison:   {result['error_correction_comparison']['summary']}")
     if not args.no_knowledge:
         lines += [
             f"Unstructured demo: three fictional documents in the 'knowledge' store; originals in {svc.knowledge.originals_dir}.",
@@ -130,6 +141,77 @@ def cmd_demo(args: argparse.Namespace) -> None:
             "Remove everything the demo added with: auto-ontology-mcp demo --remove",
         ]
     print("\n".join(lines), file=sys.stderr)
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """Simplified first-run setup: initialize demo or datasource, run comparison, and print client config."""
+    from .demo import build_demo_database, run_demo_comparison
+    from .demo_knowledge import seed_demo_knowledge
+    from .grounded import seed_promotion_knowledge
+
+    settings = _settings()
+    svc = _service()
+    summary: dict = {"home": str(settings.home), "preset": args.preset}
+    if not args.no_demo:
+        path = settings.home / "demo_retail.sqlite"
+        build_demo_database(path)
+        svc.add_datasource("demo", f"sqlite:///{path}", description="Synthetic retail sales database.", scan=True)
+        seed_demo_knowledge(svc)
+        seed_promotion_knowledge(svc)
+        summary["demo_comparison"] = run_demo_comparison(svc, "demo")
+    summary["readiness"] = svc.check_readiness()
+    env: dict[str, str] = {}
+    if args.preset and args.preset != "all":
+        env["AUTO_ONTOLOGY_TOOL_PRESET"] = args.preset
+    if args.policy and args.policy != "explore":
+        env["AUTO_ONTOLOGY_EXECUTION_POLICY"] = args.policy
+    summary["recommended_env"] = env
+    _print(summary)
+
+
+def cmd_backup(args: argparse.Namespace) -> None:
+    from .backup import create_backup
+
+    _print(create_backup(_service(), args.dest, label=args.label))
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    from .backup import restore_backup, verify_backup
+
+    if args.verify_only:
+        _print(verify_backup(args.src))
+        return
+    _print(restore_backup(_service(), args.src, rebuild_vectors=not args.no_rebuild_vectors))
+
+
+def cmd_credentials(args: argparse.Namespace) -> None:
+    from .security import CredentialStore, migrate_plaintext_urls
+
+    svc = _service()
+    cred_store = CredentialStore(
+        backend=args.backend or svc.settings.credential_backend,
+        file_path=svc.store.path.parent / ".credentials.json",
+    )
+    if args.cred_action == "migrate":
+        _print(migrate_plaintext_urls(svc, cred_store, dry_run=args.dry_run, verify_connection=args.verify))
+        return
+    _print(migrate_plaintext_urls(svc, cred_store, dry_run=True))
+
+
+def cmd_answer(args: argparse.Namespace) -> None:
+    from .grounded import build_grounded_answer
+
+    _print(
+        build_grounded_answer(
+            _service(),
+            args.question,
+            datasource=args.datasource,
+            sql=args.sql,
+            policy=args.policy,
+            basis=args.basis,
+            period=args.period,
+        )
+    )
 
 
 def cmd_add(args: argparse.Namespace) -> None:
@@ -224,8 +306,43 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("demo", help="set up the demos: the retail database 'demo' and three documents in the knowledge store")
     p.add_argument("--path", default=None, help="where to write the demo database")
     p.add_argument("--no-knowledge", action="store_true", help="only the structured demo (the retail database)")
+    p.add_argument("--promotions", action="store_true", help="also seed the 2024 promotion policy document and dispute")
+    p.add_argument("--compare", action="store_true", help="run the wrong-join (240) vs corrected-join (3,200) comparison")
     p.add_argument("--remove", action="store_true", help="remove the demo database registration and the demo documents")
     p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("init", help="simplified first-run setup with demo, join comparison, and preset recommendation")
+    p.add_argument("--preset", choices=["readonly", "answer", "analyst", "modeler", "knowledge", "admin", "all"], default="analyst")
+    p.add_argument("--policy", choices=["explore", "verify", "report"], default="verify")
+    p.add_argument("--no-demo", action="store_true", help="skip seeding the demo database")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("backup", help="create a consistent, checksummed backup of SQLite stores and vault originals")
+    p.add_argument("dest", help="destination directory for the backup")
+    p.add_argument("--label", default=None, help="optional label recorded in manifest.json")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("restore", help="verify and restore SQLite stores and vault originals from a backup")
+    p.add_argument("src", help="backup directory to restore from")
+    p.add_argument("--verify-only", action="store_true", help="only verify manifest checksums and SQLite integrity")
+    p.add_argument("--no-rebuild-vectors", action="store_true", help="skip rebuilding the vector index after restore")
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("credentials", help="inspect or migrate plaintext datasource credentials to OS/secure credential store")
+    p.add_argument("cred_action", choices=["status", "migrate"], default="status", nargs="?")
+    p.add_argument("--backend", choices=["auto", "macos_keychain", "linux_secret_service", "file", "memory"], default=None)
+    p.add_argument("--dry-run", action="store_true", help="show candidates without modifying ontology.db")
+    p.add_argument("--verify", action="store_true", help="verify credential round-trip before finishing migration")
+    p.set_defaults(func=cmd_credentials)
+
+    p = sub.add_parser("answer", help="run a bilingual grounded answer combining SQL metrics, citations, and governance")
+    p.add_argument("question", help="Korean or English question")
+    p.add_argument("--datasource", default="demo")
+    p.add_argument("--sql", default=None)
+    p.add_argument("--policy", choices=["explore", "verify", "report"], default="report")
+    p.add_argument("--basis", choices=["delivery", "billing"], default=None)
+    p.add_argument("--period", default=None)
+    p.set_defaults(func=cmd_answer)
 
     p = sub.add_parser("add", help="register a datasource and scan it")
     p.add_argument("name")

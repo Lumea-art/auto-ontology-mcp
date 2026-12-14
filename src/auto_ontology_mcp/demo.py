@@ -10,6 +10,8 @@ There is no advertising data, so "return on ad spend" is unanswerable.
 
 from __future__ import annotations
 
+from typing import Any
+
 import random
 import sqlite3
 from datetime import date, timedelta
@@ -197,3 +199,44 @@ def build_demo_database(path: Path, *, seed: int = 7) -> Path:
     con.commit()
     con.close()
     return path
+
+
+WRONG_JOIN_SQL = (
+    "SELECT COUNT(*) AS order_count FROM customers c "
+    "JOIN orders o ON c.customer_id = o.order_id"
+)
+CORRECT_JOIN_SQL = (
+    "SELECT COUNT(*) AS order_count FROM customers c "
+    "JOIN orders o ON o.customer_id = c.customer_id"
+)
+
+
+def run_demo_comparison(svc: Any, datasource: str = "demo") -> dict[str, Any]:
+    """Compare the wrong join (240 rows) vs corrected join (3,200 rows) across explore and strict policies."""
+    wrong_explore = svc.run_sql(WRONG_JOIN_SQL, datasource=datasource, policy="explore")
+    wrong_verify = svc.run_sql(WRONG_JOIN_SQL, datasource=datasource, policy="verify")
+    wrong_report = svc.run_sql(WRONG_JOIN_SQL, datasource=datasource, policy="report")
+    correct_report = svc.run_sql(CORRECT_JOIN_SQL, datasource=datasource, policy="report")
+    wrong_count = wrong_explore["rows"][0][0] if wrong_explore.get("rows") else 0
+    correct_count = correct_report["rows"][0][0] if correct_report.get("rows") else 0
+    return {
+        "datasource": datasource,
+        "wrong_join": {
+            "sql": WRONG_JOIN_SQL,
+            "explore_count": wrong_count,
+            "explore_warnings": wrong_explore.get("warnings", []),
+            "verify_blocked": wrong_verify.get("blocked", False),
+            "verify_errors": wrong_verify.get("errors", []),
+            "report_blocked": wrong_report.get("blocked", False),
+        },
+        "corrected_join": {
+            "sql": CORRECT_JOIN_SQL,
+            "report_blocked": correct_report.get("blocked", False),
+            "report_count": correct_count,
+            "applied_joins": correct_report.get("applied_joins", []),
+        },
+        "summary": (
+            f"Wrong join (customers.customer_id = orders.order_id): explore returned {wrong_count} rows with warning, "
+            f"strict verify/report blocked it; corrected join (orders.customer_id = customers.customer_id) returned {correct_count:,} rows."
+        ),
+    }
