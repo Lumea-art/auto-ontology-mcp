@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+import re
 import sqlite3
 import threading
 from collections import defaultdict
@@ -238,6 +239,138 @@ def _indexable_values(values: list[Any]) -> bool:
     return all(isinstance(v, str) and len(v) <= VALUE_INDEX_MAX_LENGTH for v in values)
 
 
+class _DuckDBInspector:
+    """The metadata a scan reads, from DuckDB's own catalog functions.
+
+    SQLAlchemy's DuckDB dialect reflects through ``pg_catalog``, which DuckDB 2.0 moved into the
+    ``system`` catalog: ``get_columns`` fails with a missing ``pg_catalog.pg_collation`` and the
+    key calls fail on ``REGCLASS``, so a scan read no column at all. The functions below are the
+    stable interface, and they also answer in one query what reflection asks in several.
+    """
+
+    def __init__(self, connections: Connections, ds: dict[str, Any], engine: Any) -> None:
+        self.connections = connections
+        self.ds = ds
+        self.engine = engine
+
+    def _rows(self, sql: str) -> list[list[Any]]:
+        return self.connections.run_readonly(self.ds, sql).rows
+
+    @staticmethod
+    def _literal(value: Any) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def _where(self, name: str, schema: str | None, column: str) -> str:
+        # DuckDB schemas are spelled database.schema when reflection lists them; its own catalog
+        # keeps database_name and schema_name apart. Without one, the current database and schema
+        # scope the query: a same-named table in another schema must not contribute rows.
+        database, bare = (schema.rsplit(".", 1) if schema and "." in schema else (None, schema))
+        where = f"{column} = {self._literal(name)}"
+        where += f" AND schema_name = {self._literal(bare)}" if bare else " AND schema_name = current_schema()"
+        where += (
+            f" AND database_name = {self._literal(database)}"
+            if database
+            else " AND database_name = current_database()"
+        )
+        return where
+
+    # Listing still comes from SQLAlchemy: these calls read the DuckDB catalog directly and work.
+    def get_schema_names(self) -> list[str]:
+        return sa.inspect(self.engine).get_schema_names()
+
+    @property
+    def default_schema_name(self) -> str | None:
+        return sa.inspect(self.engine).default_schema_name
+
+    def get_table_names(self, schema: str | None = None) -> list[str]:
+        if schema is None:
+            # Listing without a schema spans every schema in the database, which would read two
+            # tables of one name twice; the default scan reads the current schema only.
+            rows = self._rows(
+                "SELECT table_name FROM duckdb_tables() "
+                "WHERE schema_name = current_schema() AND database_name = current_database() AND NOT internal"
+            )
+            return [row[0] for row in rows]
+        return sa.inspect(self.engine).get_table_names(schema=schema)
+
+    def get_view_names(self, schema: str | None = None) -> list[str]:
+        if schema is None:
+            rows = self._rows(
+                "SELECT view_name FROM duckdb_views() "
+                "WHERE schema_name = current_schema() AND database_name = current_database() AND NOT internal"
+            )
+            return [row[0] for row in rows]
+        return sa.inspect(self.engine).get_view_names(schema=schema)
+
+    def get_columns(self, table: str, schema: str | None = None) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT column_name, data_type, is_nullable, column_default, comment FROM duckdb_columns() "
+            f"WHERE {self._where(table, schema, 'table_name')} AND NOT internal ORDER BY column_index"
+        )
+        return [
+            {"name": r[0], "type": r[1], "nullable": bool(r[2]), "default": r[3], "comment": r[4]}
+            for r in rows
+        ]
+
+    def get_pk_constraint(self, table: str, schema: str | None = None) -> dict[str, Any]:
+        rows = self._rows(
+            "SELECT constraint_column_names FROM duckdb_constraints() "
+            f"WHERE {self._where(table, schema, 'table_name')} AND constraint_type = 'PRIMARY KEY'"
+        )
+        columns: list[str] = []
+        for row in rows:
+            columns.extend(row[0] or [])
+        return {"constrained_columns": columns}
+
+    def get_foreign_keys(self, table: str, schema: str | None = None) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT constraint_column_names, referenced_table, referenced_column_names, constraint_text "
+            "FROM duckdb_constraints() "
+            f"WHERE {self._where(table, schema, 'table_name')} AND constraint_type = 'FOREIGN KEY'"
+        )
+        keys = []
+        for columns, referred_table, referred_columns, text in rows:
+            if not referred_table:
+                # Older DuckDBs report the reference only in the text: FOREIGN KEY (a) REFERENCES t(b).
+                found = re.search(r"REFERENCES\s+([^\s(]+)\s*\(([^)]*)\)", text or "", re.IGNORECASE)
+                if not found:
+                    continue
+                referred_table = found.group(1)
+                referred_columns = [part.strip().strip('"') for part in found.group(2).split(",")]
+            referred_schema = None
+            if "." in referred_table:
+                referred_schema, referred_table = referred_table.rsplit(".", 1)
+                referred_schema = referred_schema.strip('"')
+            constrained = list(columns or [])
+            if not constrained:
+                found = re.search(r"\(([^)]*)\)\s*REFERENCES", text or "", re.IGNORECASE)
+                constrained = [part.strip().strip('"') for part in found.group(1).split(",")] if found else []
+            keys.append(
+                {
+                    "constrained_columns": constrained,
+                    "referred_schema": referred_schema,
+                    "referred_table": referred_table.strip('"'),
+                    "referred_columns": list(referred_columns or []),
+                }
+            )
+        return keys
+
+    def get_table_comment(self, table: str, schema: str | None = None) -> dict[str, Any]:
+        for function, column in (("duckdb_tables()", "table_name"), ("duckdb_views()", "view_name")):
+            rows = self._rows(
+                f"SELECT comment FROM {function} WHERE {self._where(table, schema, column)} AND NOT internal"
+            )
+            if rows:
+                return {"text": rows[0][0]}
+        return {"text": None}
+
+    def get_view_definition(self, view: str, schema: str | None = None) -> str | None:
+        rows = self._rows(
+            f"SELECT sql FROM duckdb_views() WHERE {self._where(view, schema, 'view_name')} AND NOT internal"
+        )
+        return rows[0][0] if rows else None
+
+
 class Scanner:
     def __init__(
         self, store: Store, connections: Connections, sample_rows: int, workers: int = 1, value_index_max: int = 200
@@ -286,7 +419,13 @@ class Scanner:
         def native_cols(names: list[Any] | None) -> list[Any]:
             return [native(n) for n in names or []]
 
-        inspector = sa.inspect(engine)
+        def new_inspector() -> Any:
+            # DuckDB 2.0's reflection is broken; the scan reads its catalog functions instead.
+            if backend == "duckdb":
+                return _DuckDBInspector(self.connections, ds, engine)
+            return sa.inspect(engine)
+
+        inspector = new_inspector()
         wanted = schemas or ds.get("schemas") or None
         schema_list: list[str | None] = list(wanted) if wanted else _default_schemas(inspector, backend)
         warnings: list[str] = []
@@ -344,7 +483,7 @@ class Scanner:
             schema, name, kind = task
             found = getattr(local, "inspector", None)
             if found is None:
-                found = local.inspector = sa.inspect(engine)  # type: ignore[attr-defined]
+                found = local.inspector = new_inspector()  # type: ignore[attr-defined]
             try:
                 cols = found.get_columns(name, schema=schema)
                 pk = (found.get_pk_constraint(name, schema=schema) or {}).get("constrained_columns") or []
