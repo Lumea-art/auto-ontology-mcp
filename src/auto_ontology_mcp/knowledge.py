@@ -215,9 +215,21 @@ CREATE TABLE IF NOT EXISTS {SOURCES_TABLE} (
     content TEXT,
     original TEXT,
     tags TEXT,
-    authority TEXT
+    authority TEXT,
+    claimed_authority TEXT,
+    verified_authority TEXT,
+    authority_verified_by TEXT,
+    authority_verified_at TEXT,
+    content_hash TEXT
 )
 """
+SOURCE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("claimed_authority", "TEXT"),
+    ("verified_authority", "TEXT"),
+    ("authority_verified_by", "TEXT"),
+    ("authority_verified_at", "TEXT"),
+    ("content_hash", "TEXT"),
+)
 CONFLICTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS {CONFLICTS_TABLE} (
     id INTEGER PRIMARY KEY,
@@ -1068,11 +1080,21 @@ class Knowledge:
         self.index.sync()
         return {"deleted": term["name"], "records_deleted": rows}
 
+    def _ensure_source_columns(self, con: sqlite3.Connection) -> None:
+        existing = {r[1] for r in con.execute(f"PRAGMA table_info({SOURCES_TABLE})").fetchall()}
+        if not existing:
+            con.execute(SOURCES_DDL)
+            return
+        for col_name, col_ddl in SOURCE_EXTRA_COLUMNS:
+            if col_name not in existing:
+                con.execute(f"ALTER TABLE {SOURCES_TABLE} ADD COLUMN {col_name} {col_ddl}")
+
     # ------------------------------------------------------------- sources
     def _source_id(self, con: sqlite3.Connection, source: Any, replaced: list[dict[str, Any]] | None = None) -> int | None:
         """Resolve or register a source. ``replaced`` collects originals that a changed document replaced."""
         if source is None:
             return None
+        self._ensure_source_columns(con)
         if isinstance(source, bool):
             raise KnowledgeError("source must be an id or an object with a title")
         if isinstance(source, (int, str)) and str(source).removeprefix("source:").isdigit():
@@ -1090,7 +1112,11 @@ class Knowledge:
             if source.get("tags") is not None:
                 updates["tags"] = _normalize_tags(source["tags"])
             if source.get("authority") is not None:
-                updates["authority"] = _normalize_authority(source["authority"])
+                norm_auth = _normalize_authority(source["authority"])
+                updates["authority"] = norm_auth
+                updates["claimed_authority"] = norm_auth
+            if source.get("claimed_authority") is not None:
+                updates["claimed_authority"] = _normalize_authority(source["claimed_authority"])
             if updates:
                 sets = ", ".join(f"{k} = ?" for k in updates)
                 con.execute(f"UPDATE {SOURCES_TABLE} SET {sets} WHERE id = ?", (*updates.values(), sid))
@@ -1107,7 +1133,11 @@ class Knowledge:
         if "tags" in values:
             values["tags"] = _normalize_tags(values["tags"])
         if "authority" in values:
-            values["authority"] = _normalize_authority(values["authority"])
+            norm_auth = _normalize_authority(values["authority"])
+            values["authority"] = norm_auth
+            values["claimed_authority"] = norm_auth
+        if source.get("claimed_authority") is not None:
+            values["claimed_authority"] = _normalize_authority(source["claimed_authority"])
         sid = self._upsert_source(con, title, values)
         self._store_original(con, sid, source, replaced)
         return sid
@@ -1301,6 +1331,7 @@ class Knowledge:
         on_conflict: str = "update",
         create_missing_refs: bool = True,
     ) -> dict[str, Any]:
+        self.svc.staging.check_write_access()
         ds = self.ds()
         term = self.entity(ds, entity)
         spec, table = term["spec"], term["spec"]["table"]
@@ -1451,6 +1482,23 @@ class Knowledge:
                 except (KnowledgeError, sqlite3.Error) as exc:
                     raise KnowledgeError(f"Nothing was saved. record {i}: {exc}") from exc
         self._refresh(ds, tuple(touched))
+        if self.svc.staging._state() is not None:
+            written_ids = list(result["inserted"]) + list(result["updated"])
+            if written_ids:
+                with self._write(foreign_keys=False) as con:
+                    ddl_row = con.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                    ).fetchone()
+                    ddl = ddl_row[0] if ddl_row else None
+                    marks = ",".join("?" for _ in written_ids)
+                    committed_rows = [
+                        dict(r) for r in con.execute(f"SELECT * FROM {q(table)} WHERE id IN ({marks})", written_ids)
+                    ]
+                    if batch_source is not None:
+                        srow = con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE id = ?", (batch_source,)).fetchone()
+                        if srow is not None:
+                            self.svc.staging.record_external_knowledge_rows(SOURCES_TABLE, [dict(srow)])
+                self.svc.staging.record_external_knowledge_rows(table, committed_rows, ddl=ddl)
         log_counts = {k: len(v) for k, v in result.items()}
         if flagged:
             log_counts["flagged"] = len(flagged)
@@ -1471,6 +1519,7 @@ class Knowledge:
         return out
 
     def edit_records(self, entity: str, action: str, ids: list[int], values: dict[str, Any] | None = None, source: Any = None) -> dict[str, Any]:
+        self.svc.staging.check_write_access()
         ds = self.ds()
         term = self.entity(ds, entity)
         spec, table = term["spec"], term["spec"]["table"]
@@ -1687,20 +1736,111 @@ class Knowledge:
         return {"entity": term["name"], **result, "total_records": self._count(table)}
 
     # ------------------------------------------------------------ conflicts
+    def verify_source_authority(
+        self,
+        source_id: int,
+        verified_authority: str,
+        verified_by: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Admin/reviewer verification of a source's authority grade, separate from the ingestor's claim."""
+        ds = self.ds(create=False)
+        if ds is None or not self.path.exists():
+            raise KnowledgeError("The knowledge store is empty.")
+        norm = _normalize_authority(verified_authority)
+        if not norm:
+            raise KnowledgeError("verified_authority is required.")
+        reviewer = (verified_by or "").strip()
+        if not reviewer:
+            raise KnowledgeError("verified_by is required.")
+        ts = now()
+        with self._write() as con:
+            self._ensure_source_columns(con)
+            row = con.execute(
+                f"SELECT id, title, authority, claimed_authority FROM {SOURCES_TABLE} WHERE id = ?",
+                (int(source_id),),
+            ).fetchone()
+            if not row:
+                raise KnowledgeError(f"No source with id {source_id}.")
+            claimed = row["claimed_authority"] or row["authority"]
+            con.execute(
+                f"UPDATE {SOURCES_TABLE} SET verified_authority = ?, authority_verified_by = ?, authority_verified_at = ? WHERE id = ?",
+                (norm, reviewer, ts, int(source_id)),
+            )
+        claimed_score = _authority_score(claimed)
+        verified_score = _authority_score(norm)
+        mismatch = bool(
+            claimed_score is not None and verified_score is not None and claimed_score > verified_score
+        )
+        self.store.log(
+            "source_authority",
+            str(source_id),
+            "verify",
+            {
+                "claimed_authority": claimed,
+                "verified_authority": norm,
+                "verified_by": reviewer,
+                "authority_mismatch": mismatch,
+                "note": note,
+            },
+        )
+        return {
+            "source_id": int(source_id),
+            "title": row["title"],
+            "claimed_authority": claimed,
+            "verified_authority": norm,
+            "verified_by": reviewer,
+            "verified_at": ts,
+            "authority_mismatch": mismatch,
+            **({"note": note} if note else {}),
+        }
+
     def _source_meta(self, con: sqlite3.Connection, source_id: int | None) -> dict[str, Any]:
         if source_id is None:
-            return {"source_id": None, "source_title": None, "source_tags": [], "source_authority": None}
+            return {
+                "source_id": None,
+                "source_title": None,
+                "source_tags": [],
+                "source_authority": None,
+                "claimed_authority": None,
+                "verified_authority": None,
+                "authority_verified_by": None,
+                "authority_verified_at": None,
+                "authority_mismatch": False,
+            }
+        self._ensure_source_columns(con)
         row = con.execute(
-            f"SELECT id, title, tags, authority FROM {SOURCES_TABLE} WHERE id = ?",
+            f"SELECT id, title, tags, authority, claimed_authority, verified_authority, authority_verified_by, authority_verified_at "
+            f"FROM {SOURCES_TABLE} WHERE id = ?",
             (source_id,),
         ).fetchone()
         if not row:
-            return {"source_id": source_id, "source_title": None, "source_tags": [], "source_authority": None}
+            return {
+                "source_id": source_id,
+                "source_title": None,
+                "source_tags": [],
+                "source_authority": None,
+                "claimed_authority": None,
+                "verified_authority": None,
+                "authority_verified_by": None,
+                "authority_verified_at": None,
+                "authority_mismatch": False,
+            }
+        claimed = row["claimed_authority"] or row["authority"]
+        verified = row["verified_authority"]
+        c_score = _authority_score(claimed)
+        v_score = _authority_score(verified)
+        mismatch = bool(c_score is not None and v_score is not None and c_score > v_score)
         return {
             "source_id": row["id"],
             "source_title": row["title"],
             "source_tags": _parse_tags(row["tags"]),
-            "source_authority": row["authority"],
+            "source_authority": verified or claimed,
+            "claimed_authority": claimed,
+            "verified_authority": verified,
+            "authority_verified_by": row["authority_verified_by"],
+            "authority_verified_at": row["authority_verified_at"],
+            "authority_mismatch": mismatch,
         }
 
     def _format_conflict(self, con: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -1785,8 +1925,12 @@ class Knowledge:
         src: dict[str, Any],
         tag_priority: list[str] | None,
         use_authority: bool,
-    ) -> tuple[int, float]:
-        """Higher tuple wins: (tag_rank, authority_score)."""
+        require_verified_authority: bool = False,
+    ) -> tuple[int, int, float]:
+        """Higher tuple wins: (tag_rank, verified_flag, authority_score).
+
+        Admin-verified authority always takes precedence over an unverified ingestor claim.
+        """
         tag_rank = -1
         if tag_priority:
             src_tags = _tag_tokens(src.get("source_tags"))
@@ -1795,12 +1939,125 @@ class Knowledge:
                 if ptag.strip().casefold() in src_tags:
                     tag_rank = n - idx
                     break
+        verified_flag = 0
         auth_score = -1.0
         if use_authority:
-            sc = _authority_score(src.get("source_authority"))
-            if sc is not None:
-                auth_score = sc
-        return (tag_rank, auth_score)
+            if src.get("verified_authority"):
+                verified_flag = 1
+                sc = _authority_score(src.get("verified_authority"))
+                if sc is not None:
+                    auth_score = sc
+            elif not require_verified_authority:
+                sc = _authority_score(src.get("claimed_authority") or src.get("source_authority"))
+                if sc is not None:
+                    auth_score = sc
+        return (tag_rank, verified_flag, auth_score)
+
+    def audit_rules(self, entity: str | None = None) -> dict[str, Any]:
+        """Classify ontology rules into enforced vs stored_only and report violating rows."""
+        ds = self.ds(create=False)
+        if ds is None or not self.path.exists():
+            return {"entities": [], "enforced_rules": [], "stored_only_rules": [], "violating_rows": []}
+        terms = self.store.terms(ds["id"])
+        entity_terms = [t for t in terms if t.get("kind") == "entity" and isinstance(t.get("spec"), dict)]
+        if entity:
+            entity_terms = [t for t in entity_terms if t["name"].casefold() == entity.casefold()]
+        enforced_all: list[dict[str, Any]] = []
+        stored_only_all: list[dict[str, Any]] = []
+        violations_all: list[dict[str, Any]] = []
+        per_entity: list[dict[str, Any]] = []
+
+        STORED_ONLY_KEYS = ("subclass_of", "disjoint_with", "cardinality", "unit", "iri", "same_as")
+
+        with self._write() as con:
+            for t in entity_terms:
+                spec = t["spec"]
+                table = spec.get("table")
+                if not table:
+                    continue
+                ent_enforced: list[dict[str, Any]] = []
+                ent_stored: list[dict[str, Any]] = []
+                ent_violations: list[dict[str, Any]] = []
+
+                ont = t.get("ontology") if isinstance(t.get("ontology"), dict) else {}
+                for k in STORED_ONLY_KEYS:
+                    if ont.get(k) not in (None, "", []):
+                        ent_stored.append({"entity": t["name"], "scope": "type", "rule": k, "value": ont[k]})
+                if ont.get("enum"):
+                    ent_stored.append({"entity": t["name"], "scope": "type", "rule": "enum", "value": ont["enum"]})
+                if ont.get("constraints"):
+                    ent_stored.append({"entity": t["name"], "scope": "type", "rule": "constraints", "value": ont["constraints"]})
+
+                table_exists = bool(
+                    con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+                )
+                rows = [dict(r) for r in con.execute(f"SELECT * FROM {q(table)}").fetchall()] if table_exists else []
+
+                for col in spec.get("columns", []):
+                    cname = col["name"]
+                    if col.get("required"):
+                        ent_enforced.append({"entity": t["name"], "column": cname, "rule": "required", "value": True})
+                        for r in rows:
+                            if r.get(cname) in (None, ""):
+                                ent_violations.append({"entity": t["name"], "table": table, "row_id": r.get("id"), "column": cname, "rule": "required", "value": r.get(cname), "expected": "non-empty"})
+                    enum_vals = col.get("enum") or col.get("enum_values")
+                    if enum_vals:
+                        ent_enforced.append({"entity": t["name"], "column": cname, "rule": "enum", "value": list(enum_vals)})
+                        allowed_set = {str(v) for v in enum_vals}
+                        for r in rows:
+                            val = r.get(cname)
+                            if val is not None and str(val) not in allowed_set:
+                                ent_violations.append({"entity": t["name"], "table": table, "row_id": r.get("id"), "column": cname, "rule": "enum", "value": val, "expected": list(enum_vals)})
+                    cons = col.get("constraints")
+                    if cons:
+                        cons_list = cons if isinstance(cons, list) else [cons]
+                        for citem in cons_list:
+                            if isinstance(citem, dict) and isinstance(citem.get("pattern"), str):
+                                pat = citem["pattern"]
+                                ent_enforced.append({"entity": t["name"], "column": cname, "rule": "pattern", "value": pat})
+                                rx = re.compile(pat)
+                                for r in rows:
+                                    val = r.get(cname)
+                                    if val is not None and not rx.search(str(val)):
+                                        ent_violations.append({"entity": t["name"], "table": table, "row_id": r.get("id"), "column": cname, "rule": "pattern", "value": val, "expected": pat})
+                            else:
+                                ent_stored.append({"entity": t["name"], "column": cname, "rule": "constraints", "value": citem})
+                    for k in STORED_ONLY_KEYS:
+                        if col.get(k) not in (None, "", []):
+                            ent_stored.append({"entity": t["name"], "column": cname, "rule": k, "value": col[k]})
+
+                enforced_all.extend(ent_enforced)
+                stored_only_all.extend(ent_stored)
+                violations_all.extend(ent_violations)
+                per_entity.append({
+                    "entity": t["name"],
+                    "table": table,
+                    "enforced_rules": ent_enforced,
+                    "stored_only_rules": ent_stored,
+                    "violating_rows": ent_violations,
+                })
+        return {
+            "entities": per_entity,
+            "enforced_rules": enforced_all,
+            "stored_only_rules": stored_only_all,
+            "violating_rows": violations_all,
+        }
+
+    def approval_and_conflict_history(
+        self,
+        entity: str | None = None,
+        record_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Return full approval status history and conflict resolution history."""
+        conflicts = self.list_conflicts(entity=entity, status="all", record_id=record_id, limit=500)
+        changelog = self.store.all(
+            "SELECT * FROM changelog WHERE entity_type IN ('source_authority', 'knowledge_records', 'conflict', 'term') ORDER BY seq ASC"
+        )
+        return {
+            "conflicts": conflicts["conflicts"],
+            "open_conflicts": conflicts["open_count"],
+            "audit_events": changelog,
+        }
 
     def resolve_conflict(
         self,
@@ -1813,6 +2070,7 @@ class Knowledge:
         authorize: bool = False,
         note: str | None = None,
         entity: str | None = None,
+        require_verified_authority: bool = False,
     ) -> dict[str, Any]:
         ds = self.ds(create=False)
         if ds is None or not self.path.exists():
@@ -1866,8 +2124,8 @@ class Knowledge:
                 if decision == "policy":
                     ex_meta = self._source_meta(con, row["existing_source_id"])
                     in_meta = self._source_meta(con, row["incoming_source_id"])
-                    ex_rank = self._rank_source_side(ex_meta, tag_priority, use_authority)
-                    in_rank = self._rank_source_side(in_meta, tag_priority, use_authority)
+                    ex_rank = self._rank_source_side(ex_meta, tag_priority, use_authority, require_verified_authority=require_verified_authority)
+                    in_rank = self._rank_source_side(in_meta, tag_priority, use_authority, require_verified_authority=require_verified_authority)
                     policy_desc = json.dumps(
                         {"tag_priority": tag_priority or [], "use_authority": use_authority, "existing_rank": ex_rank, "incoming_rank": in_rank},
                         ensure_ascii=False,

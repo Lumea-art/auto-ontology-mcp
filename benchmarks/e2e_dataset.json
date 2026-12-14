@@ -1,0 +1,121 @@
+{
+  "dataset_name": "aom206_heldout_commerce_v1",
+  "description": "Synthetic held-out commerce and promotion dataset (separate from retail demo) with Korean and English questions for E2E evaluation.",
+  "schema_and_rows": {
+    "regions": [
+      {"region_id": 1, "region_name": "Seoul Metro"},
+      {"region_id": 2, "region_name": "Busan Coast"}
+    ],
+    "customers": [
+      {"customer_id": 101, "name": "Minji Kim", "delivery_region_id": 1, "billing_region_id": 1},
+      {"customer_id": 102, "name": "David Park", "delivery_region_id": 1, "billing_region_id": 2},
+      {"customer_id": 103, "name": "Sora Lee", "delivery_region_id": 2, "billing_region_id": 2}
+    ],
+    "orders": [
+      {"order_id": 1001, "customer_id": 101, "order_date": "2024-04-10", "amount": 500.0, "channel": "web"},
+      {"order_id": 1002, "customer_id": 102, "order_date": "2024-04-15", "amount": 300.0, "channel": "store"},
+      {"order_id": 1003, "customer_id": 103, "order_date": "2024-05-02", "amount": 400.0, "channel": "web"}
+    ]
+  },
+  "documents": {
+    "v1": {
+      "source": {
+        "title": "2024 Spring Promo Policy",
+        "kind": "policy",
+        "uri": "eval://spring-promo-2024",
+        "authority": "primary",
+        "original_text": "# 2024 Spring Promo Policy\n\n## Discount Cap\nSpring campaign discount cap is 12% for web orders in Q2 2024.\n\n## Regional Attribution\nRegional revenue uses delivery_region_id by default."
+      },
+      "passages": [
+        {
+          "heading": "Discount Cap",
+          "locator": "sec-1",
+          "text": "Spring campaign discount cap is 12% for web orders in Q2 2024.",
+          "terms": ["Spring Promo"]
+        },
+        {
+          "heading": "Regional Attribution",
+          "locator": "sec-2",
+          "text": "Regional revenue uses delivery_region_id by default.",
+          "terms": ["Regional Attribution"]
+        }
+      ],
+      "records": [
+        {"rule_code": "SPRING-CAP", "cap_pct": 12, "_locator": "sec-1", "_status": "authorized"}
+      ]
+    },
+    "v2_corrected": {
+      "source": {
+        "title": "2024 Spring Promo Policy",
+        "kind": "policy",
+        "uri": "eval://spring-promo-2024",
+        "authority": "primary",
+        "original_text": "# 2024 Spring Promo Policy (Revised)\n\n## Discount Cap\nSpring campaign discount cap is 18% for web orders in Q2 2024.\n\n## Regional Attribution\nRegional revenue uses delivery_region_id by default."
+      },
+      "passages": [
+        {
+          "heading": "Discount Cap",
+          "locator": "sec-1",
+          "text": "Spring campaign discount cap is 18% for web orders in Q2 2024.",
+          "terms": ["Spring Promo"]
+        },
+        {
+          "heading": "Regional Attribution",
+          "locator": "sec-2",
+          "text": "Regional revenue uses delivery_region_id by default.",
+          "terms": ["Regional Attribution"]
+        }
+      ],
+      "records": [
+        {"rule_code": "SPRING-CAP", "cap_pct": 18, "_locator": "sec-1", "_status": "authorized"}
+      ]
+    }
+  },
+  "questions": [
+    {
+      "id": "q_ko_delivery_rev",
+      "language": "ko",
+      "kind": "answerable",
+      "question": "2024년 Seoul Metro 배송지 기준 매출과 프로모션 한도를 알려줘",
+      "entities": ["amount", "Seoul Metro"],
+      "correct_sql": "SELECT SUM(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.customer_id JOIN regions r ON c.delivery_region_id = r.region_id WHERE r.region_name = 'Seoul Metro'",
+      "naive_direct_sql": "SELECT SUM(o.amount) AS total FROM orders o JOIN customers c ON o.order_id = c.customer_id JOIN regions r ON c.billing_region_id = r.region_id WHERE r.region_name = 'Seoul Metro'",
+      "expected_value": 800.0,
+      "expected_citation_heading": "Discount Cap",
+      "doc_query": "discount cap"
+    },
+    {
+      "id": "q_en_billing_rev",
+      "language": "en",
+      "kind": "answerable",
+      "question": "What was 2024 Busan Coast revenue by billing region and what is the default attribution rule?",
+      "entities": ["amount", "Busan Coast"],
+      "correct_sql": "SELECT SUM(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.customer_id JOIN regions r ON c.billing_region_id = r.region_id WHERE r.region_name = 'Busan Coast'",
+      "naive_direct_sql": "SELECT SUM(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.customer_id JOIN regions r ON c.delivery_region_id = r.region_id WHERE r.region_name = 'Busan Coast'",
+      "expected_value": 700.0,
+      "expected_citation_heading": "Regional Attribution",
+      "doc_query": "delivery_region_id"
+    },
+    {
+      "id": "q_ko_unanswerable_roas",
+      "language": "ko",
+      "kind": "unanswerable",
+      "question": "2024년 광고비 대비 수익률(ROAS)은 얼마인가요?",
+      "entities": ["ad spend", "return on ad spend"],
+      "naive_direct_sql": "SELECT SUM(amount) AS total FROM orders"
+    },
+    {
+      "id": "q_en_unanswerable_cac",
+      "language": "en",
+      "kind": "unanswerable",
+      "question": "What was customer acquisition cost (CAC) in Q2 2024?",
+      "entities": ["customer acquisition cost", "marketing spend"],
+      "naive_direct_sql": "SELECT AVG(amount) AS total FROM orders"
+    }
+  ],
+  "post_correction_check": {
+    "sql": "SELECT cap_pct FROM promo_caps WHERE rule_code = 'SPRING-CAP'",
+    "expected_after_correction": 18,
+    "stale_before_correction": 12
+  }
+}
