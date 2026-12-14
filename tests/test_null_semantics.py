@@ -124,9 +124,9 @@ def test_a_where_condition_on_the_optional_side_turns_the_left_join_inner(shop, 
     svc, db = shop
     sql = f"{LEFT} WHERE {where}"
     warnings = _check(svc, sql)["warnings"]
-    joins = [w for w in warnings if "optional side of a LEFT JOIN" in w]
+    joins = [w for w in warnings if "right side of an outer join" in w]
     assert len(joins) == 1, warnings
-    assert "orders AS o" in joins[0] and "ON clause" in joins[0] and "INNER JOIN" in joins[0]
+    assert "orders AS o" in joins[0] and "into ON" in joins[0] and "INNER" in joins[0]
     # Di has no orders, and the WHERE drops her row that the LEFT JOIN kept.
     assert "Di" not in {name for name, _ in _rows(db, sql)}
     assert "Di" in {name for name, _ in _rows(db, LEFT)}
@@ -136,7 +136,7 @@ def test_a_right_join_judges_the_left_side(shop):
     svc, _ = shop
     sql = "SELECT c.name FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id WHERE o.status = 'shipped'"
     (warning,) = _check(svc, sql)["warnings"]
-    assert "orders AS o, the optional side of a RIGHT JOIN" in warning
+    assert "orders AS o from the left side of an outer join" in warning
 
 
 # --------------------------------------------------------- 3. negative filters

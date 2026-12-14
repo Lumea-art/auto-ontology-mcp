@@ -472,10 +472,10 @@ def cartesian_products(tree: exp.Expression, lookup: Lookup | None = None, hint:
 
 
 # --------------------------------------------------------------- NULL semantics
-# Three ways SQL that runs fine loses rows to NULL: NOT IN over a subquery that returns a NULL is
-# never true, a WHERE condition on the optional side of an outer join drops the rows the join kept,
-# and a negative filter (<>, NOT IN, NOT LIKE) is not true for a NULL. Judged from the stored
-# profile (null_fraction, holds_no_value), the declared nullability and the primary key: no probe.
+# Two ways SQL that runs fine loses rows to NULL: NOT IN over a subquery that returns a NULL is
+# never true, and a negative filter (<>, NOT IN, NOT LIKE) is not true for a NULL. Judged from the
+# stored profile (null_fraction, holds_no_value), the declared nullability and the primary key: no
+# probe. (Outer-join WHERE filters are handled by outer_join_filters below.)
 _NULL_TOLERANT = (exp.Is, exp.Coalesce, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Case, exp.If)
 
 
@@ -555,28 +555,6 @@ def _where_conjunct(node: exp.Expression) -> exp.Select | None:
     if where is None or not any(c is node for c in _conjuncts(where.this)):
         return None
     return where.parent if isinstance(where.parent, exp.Select) else None
-
-
-def _optional_sources(select: exp.Select, sources: dict[str, Any]) -> dict[str, str]:
-    """The sources an outer join may fill with NULLs, each with the join's kind (LEFT, RIGHT, FULL)."""
-    def key(node: exp.Expression | None) -> str | None:
-        name = node.alias_or_name if node is not None else ""
-        return next((n for n in sources if n.casefold() == (name or "").casefold()), None)
-
-    from_ = select.args.get("from_") or select.args.get("from")
-    seen = [k for k in [key(from_.this if from_ is not None else None)] if k]
-    out: dict[str, str] = {}
-    for join in select.args.get("joins") or []:
-        side = str(join.args.get("side") or "").upper()
-        this = key(join.this)
-        if side in ("LEFT", "FULL") and this:
-            out.setdefault(this, side)
-        if side in ("RIGHT", "FULL"):
-            for name in seen:
-                out.setdefault(name, side)
-        if this:
-            seen.append(this)
-    return out
 
 
 def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) -> tuple[list[str], list[str]]:
@@ -668,28 +646,16 @@ def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) ->
             continue
         conjuncts = list(_conjuncts(where.this))
 
-        # 2. A WHERE condition on the optional side of an outer join: the join turns inner.
-        optional = _optional_sources(select, sources)
-        turned: set[str] = set()
-        for conjunct in conjuncts if optional else []:
-            if conjunct.find(*_NULL_TOLERANT) is not None:
-                continue  # IS NULL, COALESCE, CASE and IS [NOT] DISTINCT FROM keep the unmatched rows
-            for column in _own_columns(conjunct, select):
-                owner = _alias_of(column, sources, lookup)
-                if owner not in optional or owner in turned:
-                    continue
-                turned.add(owner)
-                source = sources[owner]
-                label = _source_label(owner, source) if _is_table(source) else owner
-                side = optional[owner]
-                report(
-                    warnings, "outer join turned inner",
-                    f"WHERE {sql(conjunct)} tests {label}, the optional side of a {side} JOIN: rows with no match "
-                    f"there have NULL in {sql(column)} and are dropped, so the {side} JOIN works as an inner join. "
-                    f"Move the condition into the ON clause to keep the unmatched rows, or write INNER JOIN if "
-                    f"dropping them is intended.",
-                )
-                break
+        # 2. Skip sources whose outer-join WHERE filter is already flagged by outer_join_filters,
+        #    so negative filters on that side do not emit a second warning.
+        order = _from_sources(select)
+        turned = {
+            owner
+            for _, nulls in _null_extended(select, order)
+            for conjunct in conjuncts
+            for owner in nulls
+            if _rejects(conjunct, owner, select, sources, lookup)
+        }
 
         # 3. Negative filters that are not true for NULL: <>, !=, NOT IN (list), NOT LIKE.
         for conjunct in conjuncts:
@@ -726,6 +692,154 @@ def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) ->
 
 
 # ------------------------------------------------ empty-result & aggregate shape
+def _from_sources(select: exp.Select) -> list[str]:
+    """The sources of one scope in the order SQL associates them: FROM, then each join."""
+    names: list[str] = []
+    from_ = select.args.get("from_")
+    if from_ is not None:
+        names.append(from_.this.alias_or_name)
+        for extra in from_.expressions or []:
+            names.append(extra.alias_or_name)
+    for join in select.args.get("joins") or []:
+        names.append(join.this.alias_or_name)
+    return names
+
+
+def _null_extended(select: exp.Select, order: list[str]) -> list[tuple[str, set[str]]]:
+    """``(kind, sources)`` for each outer join: the sources its NULLs stand in for.
+
+    In ``a LEFT JOIN b`` the unmatched ``a`` rows carry NULLs for ``b``; ``a RIGHT JOIN b`` does the
+    opposite, and ``FULL`` both. The left operand of a RIGHT join is everything to its left, in the
+    order the query writes it.
+    """
+    joins = list(select.args.get("joins") or [])
+    base = len(order) - len(joins)  # the FROM sources come first, however many a comma lists
+    out: list[tuple[str, set[str]]] = []
+    for index, join in enumerate(joins):
+        kind = (join.side or "").upper()
+        target = order[base + index] if base + index < len(order) else join.this.alias_or_name
+        if kind == "LEFT":
+            out.append(("LEFT", {target}))
+        elif kind == "RIGHT":
+            out.append(("RIGHT", set(order[: base + index])))
+        elif kind == "FULL":
+            out.append(("FULL", set(order[: base + index + 1])))
+    return out
+
+
+# Nodes that pass a NULL through, or decide what one means: a condition through one of them does
+# not turn the unmatched rows away by itself. IF and IIF parse as If; IFNULL and NVL as Coalesce.
+_NULL_PASSING = (exp.Coalesce, exp.Case, exp.If, exp.Nvl2, exp.Is, exp.NullSafeEQ, exp.NullSafeNEQ)
+
+
+def _wrapped(column: exp.Column, stop: exp.Expression) -> bool:
+    """Whether one of those nodes sits between *column* and *stop*, the condition being read."""
+    node = column.parent
+    while node is not None and node is not stop:
+        if isinstance(node, _NULL_PASSING):
+            return True
+        node = node.parent
+    return False
+
+
+def _rejects(
+    node: exp.Expression,
+    owner: str,
+    select: exp.Select,
+    sources: dict[str, Any],
+    lookup: Lookup | None,
+) -> bool:
+    """Whether *node* is never TRUE when the columns of *owner* are NULL.
+
+    AND rejects when either side does, OR only when both do (an unmatched row can still survive
+    through a branch that does not read the outer join), and NOT keeps a NULL a NULL, so the
+    condition under it decides. A NULL-passing wrapper does not reject by itself.
+    """
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Or):
+        return _rejects(node.left, owner, select, sources, lookup) and _rejects(
+            node.right, owner, select, sources, lookup
+        )
+    if isinstance(node, exp.And):
+        return _rejects(node.left, owner, select, sources, lookup) or _rejects(
+            node.right, owner, select, sources, lookup
+        )
+    if isinstance(node, exp.Not):
+        return _rejects(node.this, owner, select, sources, lookup)
+    if isinstance(node, _NULL_PASSING):
+        return False
+    for column in node.find_all(exp.Column):
+        if column.find_ancestor(exp.Select) is not select:
+            continue  # a subquery of this scope has its own sources
+        if _wrapped(column, node):
+            continue
+        if _alias_of(column, sources, lookup) == owner:
+            return True
+    return False
+
+
+def outer_join_filters(
+    tree: exp.Expression, lookup: Lookup | None = None, dialect: str | None = None
+) -> list[str]:
+    """A WHERE condition on the null-extended side of an outer join drops its unmatched rows.
+
+    ``a LEFT JOIN b`` keeps every ``a`` row, with NULLs for ``b`` where nothing matched. A WHERE
+    comparison on a ``b`` column is UNKNOWN for those rows, so they go: the query answers as an
+    inner join, which is usually not what a LEFT JOIN was written for. A condition in the ON clause
+    does not do this (it decides what matches), ``IS NULL`` is the anti-join idiom and is left
+    alone, and so is a column inside COALESCE, CASE or IF, or in a subquery of its own. An OR is
+    reported only when every branch reads the null side, because otherwise an unmatched row can
+    still survive through the other branch. One warning per join lists every condition that does.
+    """
+    out: list[str] = []
+    for scope in _scopes(tree):
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        where = select.args.get("where")
+        joins = list(select.args.get("joins") or [])
+        if where is None or not joins:
+            continue
+        order = _from_sources(select)
+        sources: dict[str, Any] = dict(scope.sources)
+        physical = _source_tables(scope)
+
+        def label(name: str) -> str:
+            table = physical.get(name)
+            return _source_label(name, table) if table is not None else name
+
+        for kind, nulls in _null_extended(select, order):
+            if not nulls:
+                continue
+            conditions: list[str] = []
+            tested: list[str] = []
+            for conjunct in _conjuncts(where.this):
+                hits = [
+                    owner for owner in sorted(nulls) if _rejects(conjunct, owner, select, sources, lookup)
+                ]
+                if not hits:
+                    continue
+                condition = conjunct.sql(dialect=dialect) if dialect else conjunct.sql()
+                if condition not in conditions:
+                    conditions.append(condition)
+                for owner in hits:
+                    if owner not in tested:
+                        tested.append(owner)
+            if not conditions:
+                continue
+            side = {"LEFT": "right", "RIGHT": "left"}.get(kind)
+            origin = f"the {side} side of an outer join" if side else "an outer join"
+            nulled = f" ({label(tested[0])} NULL)" if len(tested) == 1 else ""
+            out.append(
+                f"{' and '.join(conditions)} in WHERE tests "
+                f"{', '.join(label(name) for name in tested)} from {origin}, so the rows with no match"
+                f"{nulled} are dropped and the join answers as an inner one. Move the condition into "
+                "ON to keep those rows, or make the join INNER to say it."
+            )
+    return out
+
+
 def _unwrap_select(tree: exp.Expression) -> exp.Select | None:
     node = tree
     while isinstance(node, exp.Subquery):
