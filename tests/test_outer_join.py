@@ -28,6 +28,9 @@ def _filters(sql: str) -> list[str]:
         ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x IS NOT NULL", False),
         ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE COALESCE(b.x, '') = ''", False),
         ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x = 1 OR a.x = 2", False),
+        ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x = 1 OR b.x = 2", True),
+        ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE IF(b.x = 1, 1, 0) = 0", False),
+        ("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE IIF(b.x = 1, 1, 0) = 0", False),
         # no outer join, no warning
         ("SELECT * FROM a JOIN b ON a.id = b.a_id WHERE b.x = 1", False),
         ("SELECT * FROM a, b WHERE a.id = b.a_id AND b.x = 1", False),
@@ -63,6 +66,31 @@ def test_each_outer_join_is_reported():
     assert len(out) == 2
 
 
+def test_an_outer_scope_does_not_silence_the_inner_one():
+    out = structure.outer_join_filters(parse_one(
+        "SELECT * FROM x WHERE x.k = 1 OR EXISTS "
+        "(SELECT 1 FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x = 1)"
+    ))
+
+    assert out
+
+
+def test_one_join_with_two_conditions_gets_one_warning():
+    out = structure.outer_join_filters(parse_one(
+        "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x = 1 AND b.y = 2"
+    ))
+
+    assert len(out) == 1
+    assert "b.x = 1" in out[0] and "b.y = 2" in out[0]
+
+
+def test_a_full_join_names_only_the_tested_side():
+    out = structure.outer_join_filters(parse_one("SELECT * FROM a FULL JOIN b ON a.id = b.a_id WHERE a.x = 1"))
+
+    assert "tests a from an outer join" in out[0]
+    assert "(a NULL)" in out[0] and "b NULL" not in out[0]
+
+
 def test_an_inner_scope_is_checked_too():
     out = _filters(
         "SELECT * FROM (SELECT * FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.x = 1) t"
@@ -92,6 +120,7 @@ def test_validate_sql_leaves_the_anti_join_and_the_on_clause_alone(svc):
         out = svc.validate_sql(sql)
         assert out["valid"], out["errors"]
         assert not any("outer join" in warning for warning in out["warnings"]), out["warnings"]
+
 
 def test_a_comma_in_from_does_not_shift_the_join_side():
     warned = structure.outer_join_filters(
