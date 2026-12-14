@@ -21,13 +21,23 @@ OPEN_PATHS = ("/health",)
 
 
 class TokenMiddleware:
-    def __init__(self, app: Any, token: str) -> None:
+    def __init__(self, app: Any, token: str | None = None, access_policy: Any = None) -> None:
         self.app = app
-        self.token = token
-        self.prefix = f"/{token}"
+        self.token = token or ""
+        self.prefix = f"/{self.token}" if self.token else ""
+        self.access_policy = access_policy
 
     def _ok(self, candidate: str | None) -> bool:
-        return bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())  # type: ignore[union-attr]
+        return bool(self.token) and bool(candidate) and hmac.compare_digest(candidate.encode(), self.token.encode())  # type: ignore[union-attr]
+
+    def _authenticate(self, candidate: str | None) -> tuple[bool, str | None]:
+        if self._ok(candidate):
+            return True, None
+        if self.access_policy is not None and candidate:
+            grant = self.access_policy.authenticate_token(candidate)
+            if grant is not None:
+                return True, grant.username
+        return False, None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] not in ("http", "websocket"):
@@ -37,7 +47,7 @@ class TokenMiddleware:
         if path in OPEN_PATHS or path.startswith("/.well-known/"):
             await self.app(scope, receive, send)
             return
-        if path == self.prefix or path.startswith(self.prefix + "/"):
+        if self.prefix and (path == self.prefix or path.startswith(self.prefix + "/")):
             rest = path[len(self.prefix):] or "/"
             scope = dict(scope, path=rest, raw_path=rest.encode())
             await self.app(scope, receive, send)
@@ -47,7 +57,10 @@ class TokenMiddleware:
         bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else None
         query = parse_qs(scope.get("query_string", b"").decode())
         key = (query.get("key") or query.get("token") or [None])[0]
-        if self._ok(bearer) or self._ok(key):
+        ok, principal = self._authenticate(bearer or key)
+        if ok:
+            if principal:
+                scope = dict(scope, principal=principal)
             await self.app(scope, receive, send)
             return
         body = json.dumps({"error": "unauthorized", "hint": "Pass the server token as a Bearer header, ?key=, or a /<token>/mcp path."}).encode()

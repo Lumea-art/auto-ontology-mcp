@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS relationship (
     is_default INTEGER NOT NULL DEFAULT 1,
     role TEXT,
     description TEXT,
+    verification_layer TEXT,
     updated_at TEXT,
     UNIQUE (source_column_id, target_column_id)
 );
@@ -217,8 +218,37 @@ CREATE TABLE IF NOT EXISTS golden_query (
     expect_rows INTEGER,
     min_rows INTEGER,
     max_rows INTEGER,
+    assertions TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (datasource_id, name)
+);
+
+-- Registered reports that can be traced for impact and selectively revalidated when schemas, metrics, or sources change.
+CREATE TABLE IF NOT EXISTS saved_report (
+    id TEXT PRIMARY KEY,
+    datasource_id TEXT NOT NULL REFERENCES datasource(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    question TEXT,
+    sql TEXT NOT NULL,
+    terms TEXT,
+    policy TEXT NOT NULL DEFAULT 'report',
+    last_verified_at TEXT,
+    last_status TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (datasource_id, name)
+);
+
+-- Structured change events (document revision, schema diff, metric edit) for change tracking and impact analysis.
+CREATE TABLE IF NOT EXISTS change_event (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    datasource_id TEXT,
+    target TEXT NOT NULL,
+    summary TEXT,
+    diff TEXT,
+    impact TEXT,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS query_log (
@@ -340,7 +370,7 @@ WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'l
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history", "ontology"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history", "ontology", "assertions", "diff", "impact"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -377,6 +407,12 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("status", "TEXT NOT NULL DEFAULT 'unverified'"),
         ("authorized_by", "TEXT"),
         ("authorized_at", "TEXT"),
+    ],
+    "golden_query": [
+        ("assertions", "TEXT"),
+    ],
+    "relationship": [
+        ("verification_layer", "TEXT"),
     ],
 }
 

@@ -779,7 +779,14 @@ AO_TEST_ORACLE_URL="oracle+oracledb://ao:pw@127.0.0.1:1521/?service_name=FREEPDB
 | `validation.py`, `sqlcheck.py`, `structure.py` | Read-only guard, column lineage, probe-based validation, checks on the parsed query |
 | `search.py`, `semantic.py`, `graph.py` | Lexical and optional hybrid semantic search (`fastembed` + `sqlite-vec`), join paths |
 | `guidance.py` | Rules handed to the model, adapted from Auto Ontology's prompts |
-| `server.py`, `http_auth.py`, `__main__.py` | MCP surface, HTTP token, CLI |
+| `backup.py`, `security.py`, `grounded.py`, `impact.py`, `trilogy.py` | Consistent backup/restore, RBAC & OS credential migration, bilingual grounded answers, change impact & selective revalidation, Ontology Trilogy adapter |
+| `server.py`, `http_auth.py`, `__main__.py` | MCP surface, HTTP token/user auth, CLI (`init`, `demo --compare`, `backup`, `restore`, `credentials`, `answer`) |
+
+## Operations, Migration, Recovery, and Evaluation
+
+- **Configuration & Operations**: [docs/operations.md](docs/operations.md) — execution policies (`explore`, `verify`, `report`), tool presets (`readonly`, `analyst`, `modeler`, `admin`), per-user RBAC, PII result protection, source authority verification, and ontology rule audits.
+- **Migration & Recovery**: [docs/migration-and-recovery.md](docs/migration-and-recovery.md) — migrating plaintext datasource URLs to the OS credential store, consistent backup/restore of both SQLite stores + vault originals with vector index rebuild, and shared-store staging crash recovery.
+- **Evaluation & Human Study Kit**: [docs/evaluation/protocol.md](docs/evaluation/protocol.md) and [docs/evaluation/consent-and-rubric.md](docs/evaluation/consent-and-rubric.md) — held-out bilingual E2E evaluation (`benchmarks/eval_e2e.py`) comparing Direct SQL vs Auto Ontology MCP, model-by-model evaluation adapter, consent procedure, and scoring rubric.
 
 ## Support the project
 
