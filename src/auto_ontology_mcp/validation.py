@@ -165,7 +165,15 @@ class Validator:
             b = columns.get(rel["target_column_id"])
             if a is None or b is None or {a["table_name"].casefold(), b["table_name"].casefold()} != pair:
                 continue
-            return f"{a['table_name']}.{a['name']} = {b['table_name']}.{b['name']}"
+            name = rel.get("constraint_name")
+            rows = [r for r in self.rels if name and r.get("constraint_name") == name] or [rel]
+            conditions = []
+            for row in rows:
+                ra = columns.get(row["source_column_id"])
+                rb = columns.get(row["target_column_id"])
+                if ra is not None and rb is not None:
+                    conditions.append(f"{ra['table_name']}.{ra['name']} = {rb['table_name']}.{rb['name']}")
+            return " AND ".join(conditions) if conditions else None
         return None
 
     # ------------------------------------------------------------------- main
@@ -288,6 +296,7 @@ class Validator:
         """Check join predicates; return (one_side_table_key, many_side_table_key) fan-out pairs."""
         fanned: set[tuple[str, str]] = set()
         seen: set[frozenset] = set()
+        composite: dict[str, set[tuple[str, str]]] = {}
         for a, b, _origin in analysis.joins:
             key = frozenset({(a.table, a.column), (b.table, b.column)})
             if key in seen:
@@ -315,6 +324,10 @@ class Validator:
             found = self._rel_between(ca, cb)
             if found:
                 rel, a_is_source = found
+                if rel.get("constraint_name"):
+                    composite.setdefault(rel["constraint_name"], set()).add(
+                        (rel["source_column"].casefold(), rel["target_column"].casefold())
+                    )
                 src, tgt = (ca, cb) if a_is_source else (cb, ca)
                 if rel["status"] == "rejected":
                     errors.append(f"Join {label} was reviewed and rejected in the ontology.")
@@ -365,6 +378,22 @@ class Validator:
                 fanned.add(((ca.get("schema_name") or "", ca["table_name"]), (cb.get("schema_name") or "", cb["table_name"])))
             elif cb.get("is_unique") and not ca.get("is_unique"):
                 fanned.add(((cb.get("schema_name") or "", cb["table_name"]), (ca.get("schema_name") or "", ca["table_name"])))
+        for name, used in composite.items():
+            rows = [r for r in self.rels if r.get("constraint_name") == name]
+            missing = [
+                r for r in rows
+                if (r["source_column"].casefold(), r["target_column"].casefold()) not in used
+            ]
+            if len(rows) < 2 or not missing:
+                continue
+            columns_txt = ", ".join(r["source_column"] for r in rows)
+            condition = " AND ".join(
+                f"{r['source_table']}.{r['source_column']} = {r['target_table']}.{r['target_column']}" for r in missing
+            )
+            warnings.append(
+                f"The join uses only part of the composite foreign key {rows[0]['source_table']}({columns_txt}) → "
+                f"{rows[0]['target_table']}: it also needs {condition}, or a row can match a row that is not its own."
+            )
         return fanned
 
     @staticmethod

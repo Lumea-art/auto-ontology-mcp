@@ -922,6 +922,9 @@ class Scanner:
                             "and its primary key is unknown"
                         )
                         continue
+                    # One foreign key over several columns is one join: its column pairs share a
+                    # name, so the join path emits all of them and a partial join can be spotted.
+                    constraint = f"{t['name']}({', '.join(map(str, constrained))})" if len(constrained) > 1 else None
                     for src, dst in zip(constrained, referred):
                         s = index.get((t["schema"], t["name"], src))
                         d = index.get((target_schema, target, dst))
@@ -935,10 +938,12 @@ class Scanner:
                             (s["id"], d["id"]),
                         ).fetchone()
                         if row:
-                            con.execute(
-                                "UPDATE relationship SET origin = 'declared', status = 'accepted', confidence = 1.0, updated_at = ? WHERE id = ?",
-                                (now(), row["id"]),
-                            )
+                            values: dict[str, Any] = {
+                                "origin": "declared", "status": "accepted", "confidence": 1.0, "updated_at": now(),
+                            }
+                            # A key that became single-column again must lose its old name.
+                            values["constraint_name"] = constraint
+                            self.store.update("relationship", row["id"], values, con)
                         else:
                             self.store.insert(
                                 "relationship",
@@ -947,6 +952,7 @@ class Scanner:
                                     "target_column_id": d["id"], "origin": "declared", "status": "accepted",
                                     "confidence": 1.0, "evidence": {"reasons": ["declared foreign key constraint"]},
                                     "is_default": 1, "updated_at": now(),
+                                    **({"constraint_name": constraint} if constraint else {}),
                                 },
                                 con,
                             )

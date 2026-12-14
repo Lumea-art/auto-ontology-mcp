@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS relationship (
     role TEXT,
     description TEXT,
     verification_layer TEXT,
+    constraint_name TEXT,
     updated_at TEXT,
     UNIQUE (source_column_id, target_column_id)
 );
@@ -413,6 +414,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     ],
     "relationship": [
         ("verification_layer", "TEXT"),
+        ("constraint_name", "TEXT"),
     ],
 }
 

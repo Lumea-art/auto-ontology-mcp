@@ -988,6 +988,8 @@ class OntologyService:
             "evidence": ev.get("reasons") or [],
             "description": r.get("description"),
         }
+        if r.get("constraint_name"):
+            view["constraint"] = r["constraint_name"]
         if ev.get("trimmed"):
             view["trimmed"] = True  # keys match only with surrounding whitespace trimmed
         if ev.get("chance") is not None:
@@ -1006,13 +1008,21 @@ class OntologyService:
         groups = defaultdict(list)
         for r in self.store.relationships(ds["id"], ("accepted",)):
             groups[(r["source_table"], r["target_table"])].append(r)
-        roles = [
-            {
-                "from": s, "to": t,
-                "relationships": [f"{r['source_column']} (role: {r.get('role') or 'default'}{', DEFAULT' if r.get('is_default') else ''}) [{r['id']}]" for r in g],
-            }
-            for (s, t), g in groups.items() if len(g) > 1
-        ]
+        roles = []
+        for (s, t), g in groups.items():
+            # A composite foreign key's rows are one join, not alternatives to each other.
+            by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for r in g:
+                by_key[r.get("constraint_name") or f"rel:{r['id']}"].append(r)
+            if len(by_key) < 2:
+                continue
+            entries = []
+            for rows in by_key.values():
+                columns = ", ".join(r["source_column"] for r in rows)
+                role = rows[0].get("role") or "default"
+                default = ", DEFAULT" if any(r.get("is_default") for r in rows) else ""
+                entries.append(f"{columns} (role: {role}{default}) [{rows[0]['id']}]")
+            roles.append({"from": s, "to": t, "relationships": entries})
         return {
             "datasource": ds["name"],
             "instructions": guidance.RELATIONSHIP_RULES,
