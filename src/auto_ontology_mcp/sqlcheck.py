@@ -129,7 +129,7 @@ _FORBIDDEN_EXACT = frozenset({"query", "query_table", "glob", "sniff_csv", "copy
 
 
 def _forbidden_function(name: str) -> bool:
-    n = name.lower().rsplit(".", 1)[-1]
+    n = name.lower().rsplit(".", 1)[-1].strip('"`[]')
     return (
         n in _FORBIDDEN_FUNCTIONS
         or n in _FORBIDDEN_EXACT
@@ -224,6 +224,8 @@ def guard_sources(tree: exp.Expression, catalog_tables: Iterable[tuple[str, str]
                 f"Only tables from the catalog can be read; {table.this.sql()[:60]} is a table function."
             )
         name, db = table.name.casefold(), (table.db or "").casefold()
+        if table.catalog:
+            raise SqlGuardError(f"Table {table.sql()} is not in the catalog of this datasource.")
         if not db and name in ctes:
             continue
         if (db, name) in known or (not db and name in names):

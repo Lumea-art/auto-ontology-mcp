@@ -39,6 +39,7 @@ def test_guard_rejects_writes(sql):
         "WITH x AS (SELECT * FROM orders) SELECT COUNT(*) FROM x",
         "SELECT 1 UNION ALL SELECT 2",
         "SELECT 1; /* done */",
+        "SELECT \"upper\"('x')",
     ],
 )
 def test_guard_accepts_reads(sql):
@@ -57,6 +58,10 @@ def test_guard_accepts_reads(sql):
         ("postgres", "EXPLAIN ANALYZE DELETE FROM orders"),
         ("sqlite", "SELECT zeroblob(5000000000) FROM orders"),
         ("sqlite", "SELECT randomblob(2000000000) FROM orders"),
+        ("postgres", "SELECT \"pg_read_file\"('/etc/passwd')"),
+        ("postgres", "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')"),
+        ("mysql", "SELECT `load_file`('/etc/passwd')"),
+        ("sqlite", "SELECT \"readfile\"('/etc/passwd') FROM orders"),
     ],
 )
 def test_guard_rejects_dangerous_functions(dialect, sql):
@@ -113,6 +118,20 @@ def test_ctes_subqueries_and_values_are_allowed():
     )
     guard_sources(guard_readonly(sql, "sqlite"), [("", "orders"), ("", "customers")])
     guard_sources(guard_readonly("SELECT * FROM (VALUES (1), (2)) AS v(x)", "postgres"), [])
+
+
+@pytest.mark.parametrize(
+    "dialect,sql,catalog",
+    [
+        ("tsql", "SELECT * FROM otherdb.dbo.orders", [("dbo", "orders")]),
+        ("duckdb", "SELECT * FROM cat.sch.tbl", [("sch", "tbl")]),
+    ],
+)
+def test_catalog_qualified_tables_are_refused(dialect, sql, catalog):
+    # The catalog part named another database (SQL Server) or an attached catalog
+    # (DuckDB), so matching schema and table names do not make it a cataloged source.
+    with pytest.raises(SqlGuardError, match="not in the catalog"):
+        guard_sources(guard_readonly(sql, dialect), catalog)
 
 
 def test_run_sql_refuses_uncataloged_sources(svc):
@@ -193,6 +212,18 @@ def test_file_uri_preserves_other_query_options(svc, demo_path):
     with pytest.raises(Exception) as exc:
         svc.connections.run_readonly(ds, "DELETE FROM orders")
     assert "readonly" in str(exc.value).lower() or "read-only" in str(exc.value).lower()
+
+
+@pytest.mark.parametrize("char,encoded", [("#", "%23"), ("?", "%3F")])
+def test_plain_sqlite_path_with_fragment_or_query_char_is_refused(svc, demo_path, char, encoded):
+    # The plain branch interpolates the path into a file: URI, so a decoded '#' starts a
+    # fragment SQLite ignores (mode=ro with it, on a truncated new file) and a '?' cuts
+    # the path at the query. Refuse both, as the file: branch does.
+    weird = demo_path.with_name(f"demo{char}bad.sqlite")
+    weird.write_bytes(demo_path.read_bytes())
+    url = "sqlite:///" + str(weird).replace(char, encoded)
+    with pytest.raises(OntologyError, match=f"must not contain a '\\{char}'"):
+        svc.add_datasource("badplain", url, scan=False)
 
 
 def test_extract_expressions_mines_business_logic():
