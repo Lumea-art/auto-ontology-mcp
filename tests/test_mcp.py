@@ -141,3 +141,74 @@ async def test_http_client_roundtrip(settings, svc):
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+async def test_http_token_middleware_propagates_principal_to_rbac(settings, tmp_path):
+    import json
+    import sqlite3
+    from dataclasses import replace
+
+    import uvicorn
+    from fastmcp.client.transports import StreamableHttpTransport
+    from fastmcp.exceptions import ToolError
+    from starlette.middleware import Middleware
+
+    from auto_ontology_mcp.http_auth import TokenMiddleware
+    from auto_ontology_mcp.service import OntologyService
+
+    db_a = tmp_path / "sales.sqlite"
+    db_b = tmp_path / "hr.sqlite"
+    for p in (db_a, db_b):
+        con = sqlite3.connect(p)
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        con.execute("INSERT INTO items VALUES (1, 'ok')")
+        con.commit()
+        con.close()
+
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "default_deny": True,
+                "users": {
+                    "alice": {"role": "viewer", "datasources": ["sales"], "token": "tok-alice"},
+                    "bob": {"role": "admin", "datasources": ["*"], "token": "tok-bob"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    admin_svc = OntologyService(replace(settings, access_policy_path=policy_file, user="bob"))
+    admin_svc.add_datasource("sales", f"sqlite:///{db_a}", scan=True)
+    admin_svc.add_datasource("hr", f"sqlite:///{db_b}", scan=True)
+
+    # Server starts with no default user; HTTP token determines the principal per request.
+    http_settings = replace(settings, access_policy_path=policy_file, user=None)
+    http_svc = OntologyService(http_settings)
+    mcp = build_server(http_settings, http_svc)
+    app = mcp.http_app(middleware=[Middleware(TokenMiddleware, access_policy=http_svc._access_policy)])
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        transport = StreamableHttpTransport(
+            url=f"http://127.0.0.1:{port}/mcp",
+            headers={"Authorization": "Bearer tok-alice"},
+        )
+        async with Client(transport) as client:
+            ok = await client.call_tool("run_sql", {"sql": "SELECT id, name FROM items", "datasource": "sales"})
+            assert ok.data["rows"] == [[1, "ok"]]
+            with pytest.raises(ToolError, match="not permitted to access datasource 'hr'"):
+                await client.call_tool("run_sql", {"sql": "SELECT id, name FROM items", "datasource": "hr"})
+            with pytest.raises(ToolError, match="not permitted to use tool 'add_datasource'"):
+                await client.call_tool("add_datasource", {"name": "rogue", "url": f"sqlite:///{db_a}"})
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+

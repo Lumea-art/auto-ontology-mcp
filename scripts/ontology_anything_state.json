@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/gogoymh/ontology-anything",
-  "reviewed": "156f636b762d95bc3773d5e5552c8b8ab3a2ac29",
-  "reviewed_at": "2026-12-14",
+  "reviewed": "c42e2ff0bad2dd602fbd2840cdbaf0541145fb59",
+  "reviewed_at": "2026-12-15",
   "ported": {},
   "related": {
     "src/serializer/auto_ontology_mcp.rs": [

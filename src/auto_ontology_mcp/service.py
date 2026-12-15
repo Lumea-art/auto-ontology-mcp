@@ -51,6 +51,7 @@ from .sqlcheck import (
     mask_pii_literals,
     pii_outputs,
     pii_reads,
+    pii_select_indices,
     mask_pii_markdown,
     mask_text,
     normalize_sql,
@@ -428,6 +429,7 @@ class OntologyService:
 
     # ================================================================ readiness
     def check_readiness(self) -> dict[str, Any]:
+        self._check_access(tool="check_readiness")
         out = []
         for ds in self.store.datasources():
             ok, err = self.connections.test(ds)
@@ -512,6 +514,7 @@ class OntologyService:
         self, name: str, url: str, description: str | None = None, schemas: list[str] | None = None, scan: bool = True,
         tables: list[str] | None = None, pii_columns: list[str] | None = None,
     ) -> dict[str, Any]:
+        self._check_access(datasource=(name or "").strip() or None, tool="add_datasource")
         if not self.settings.allow_datasource_tools:
             raise OntologyError("Adding datasources over MCP is disabled on this server (AUTO_ONTOLOGY_ALLOW_DATASOURCE_TOOLS=0).")
         name = (name or "").strip()
@@ -577,7 +580,7 @@ class OntologyService:
         self, datasource: str | None = None, schemas: list[str] | None = None, profile: bool = True,
         tables: list[str] | None = None, pii_columns: list[str] | None = None,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("scan_datasource", datasource)
         if split_patterns(pii_columns):
             merged = _merged_patterns(ds.get("pii_columns"), pii_columns)
             self.store.update("datasource", ds["id"], {"pii_columns": merged})
@@ -682,7 +685,7 @@ class OntologyService:
         return out
 
     def get_modeling_worklist(self, datasource: str | None = None, limit: int = 3, tables: list[str] | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("get_modeling_worklist", datasource)
         gaps = self._modeling_gaps(ds)
         all_tables, fks, modeled, new_columns = gaps["tables"], gaps["fks"], gaps["modeled"], gaps["new_columns"]
         if not all_tables:
@@ -781,7 +784,7 @@ class OntologyService:
         is_junction: bool | None = None,
         datasource: str | None = None,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("save_table_terms", datasource)
         tbl = self.table_ref(ds, table)
         if not terms:
             raise OntologyError("Give at least one Term.")
@@ -952,7 +955,7 @@ class OntologyService:
         return view
 
     def list_relationships(self, datasource: str | None = None, status: str = "proposed", table: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("list_relationships", datasource)
         statuses = ("accepted", "proposed", "rejected") if status == "all" else (status,)
         if status not in ("all", "accepted", "proposed", "rejected"):
             raise OntologyError("status must be proposed, accepted, rejected or all.")
@@ -1057,7 +1060,7 @@ class OntologyService:
         is_default: bool | None = None,
         datasource: str | None = None,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("set_relationship", datasource)
         action = (action or "").lower()
         if action not in ("accept", "reject", "add", "update", "delete"):
             raise OntologyError("action must be accept, reject, add, update or delete.")
@@ -1162,7 +1165,7 @@ class OntologyService:
 
     # ========================================================== SQL attributes
     def suggest_sql_attributes(self, datasource: str | None = None, term: str | None = None, limit: int = 15) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("suggest_sql_attributes", datasource)
         dialect = self.dialect(ds)
         terms = self.store.terms(ds["id"])
         if term:
@@ -1337,7 +1340,7 @@ class OntologyService:
         delete: bool = False,
         datasource: str | None = None,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("save_sql_attribute", datasource)
         t = self.term_ref(ds, term)
         name = clean_label(name)
         prev = self.store.one("SELECT * FROM sql_attribute WHERE term_id = ? AND lower(name) = lower(?)", (t["id"], name))
@@ -1409,7 +1412,7 @@ class OntologyService:
         delete: bool = False,
         datasource: str | None = None,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("update_term", datasource)
         t = self.term_ref(ds, term)
         if self.knowledge.is_knowledge(ds) and is_builtin(t):
             raise OntologyError(f"{t['name']} is built into the knowledge store and cannot be changed.")
@@ -1478,7 +1481,11 @@ class OntologyService:
         return {"term": self.get_term(t["id"], datasource=ds["name"], brief=True)}
 
     def save_glossary(self, entries: list[dict[str, str]] | None = None, delete: list[str] | None = None, datasource: str | None = None, global_scope: bool = False) -> dict[str, Any]:
-        ds_id = None if global_scope else self.ds(datasource)["id"]
+        if global_scope:
+            self._check_access(tool="save_glossary")
+            ds_id = None
+        else:
+            ds_id = self._authorize_ds("save_glossary", datasource)["id"]
         saved, removed = [], []
         with self.store.tx() as con:
             for e in entries or []:
@@ -1625,7 +1632,7 @@ class OntologyService:
         return levels
 
     def search_ontology(self, query: str, kinds: list[str] | None = None, limit: int = 10, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("search_ontology", datasource)
         semantic_on = self.vectors.is_available()
         hits = self._search(ds, query, kinds=[k for k in kinds if k != "value"] if kinds else None, limit=max(1, min(limit, 50)))
         # Records are searched by their stored text in the knowledge store (and elsewhere on request).
@@ -1716,7 +1723,7 @@ class OntologyService:
         }
 
     def get_term(self, term: str, datasource: str | None = None, brief: bool = False) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("get_term", datasource)
         t = self.term_ref(ds, term)
         attrs = self.store.term_attributes(t["id"])
         out: dict[str, Any] = {
@@ -1788,7 +1795,7 @@ class OntologyService:
         self, datasource: str | None = None, kind: str = "all", status: str | None = None, limit: int = 200, offset: int = 0
     ) -> dict[str, Any]:
         """The index: every Term with its one-line definition, like an LLM Wiki's index.md."""
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("list_terms", datasource)
         if kind not in ("all", "entity", "concept"):
             raise OntologyError("kind must be all, entity or concept.")
         terms = self.store.terms(ds["id"])
@@ -1833,6 +1840,7 @@ class OntologyService:
 
     def recent_changes(self, limit: int = 30) -> dict[str, Any]:
         """What was added or changed lately, newest first, like an LLM Wiki's log.md."""
+        self._check_access(tool="recent_changes")
         rows = self.store.all(
             "SELECT * FROM changelog WHERE NOT (entity_type = 'datasource' AND action = 'scan') ORDER BY seq DESC LIMIT ?",
             (max(1, min(limit, 500)),),
@@ -1863,7 +1871,7 @@ class OntologyService:
 
         if datasource is None and self.knowledge.ds(create=False) is not None:
             datasource = KNOWLEDGE_DS
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("export_wiki", datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
             default = self.knowledge.wiki_dir
@@ -1875,7 +1883,7 @@ class OntologyService:
         return export_wiki(self, ds, target)
 
     def describe_table(self, table: str, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("describe_table", datasource)
         tbl = self.table_ref(ds, table)
         attrs = defaultdict(list)
         for a in self.store.attributes_for_datasource(ds["id"]):
@@ -1933,7 +1941,7 @@ class OntologyService:
         return text[idx:] if idx >= 0 else text
 
     def find_join_path(self, source: str, target: str, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("find_join_path", datasource)
         a, b = self._table_of(ds, source), self._table_of(ds, target)
         g = self._graph(ds)
         hops = g.best_path(a["id"], b["id"])
@@ -1963,7 +1971,7 @@ class OntologyService:
 
     # ============================================================== answering
     def check_answerable(self, question: str, entities: list[str] | None = None, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("check_answerable", datasource)
         docs = self._docs(ds)
         if not entities:
             from .naming import QUESTION_WORDS, tokens
@@ -2291,7 +2299,7 @@ class OntologyService:
         datasource: str | None = None,
         authorized: bool = False,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("get_query_context", datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
         dialect = self.dialect(ds)
@@ -2425,7 +2433,7 @@ class OntologyService:
         )
 
     def lookup_values(self, column: str, contains: str | None = None, limit: int = 20, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("lookup_values", datasource)
         col = self.column_ref(ds, column)
         if col.get("pii"):
             logger.info("lookup_values refused on PII column %s.%s", col["table_name"], col["name"])
@@ -2479,7 +2487,7 @@ class OntologyService:
         )
 
     def validate_sql(self, sql: str, datasource: str | None = None, question: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("validate_sql", datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
         result = self._validator(ds).validate(sql, probe=True, question=question)
@@ -2527,7 +2535,21 @@ class OntologyService:
         policy = getattr(self, "_access_policy", None)
         if policy is None:
             return
-        policy.authorize(principal or self.principal, datasource=datasource, tool=tool)
+        from .security import current_principal
+
+        policy.authorize(principal or current_principal(self.principal), datasource=datasource, tool=tool)
+
+    def _authorize_ds(
+        self,
+        tool: str,
+        datasource: str | None = None,
+        *,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        self._check_access(principal=principal, datasource=datasource, tool=tool)
+        ds = self.ds(datasource)
+        self._check_access(principal=principal, datasource=ds["name"], tool=tool)
+        return ds
 
     def _protect_pii_rows(
         self,
@@ -2539,27 +2561,8 @@ class OntologyService:
         *,
         mode: str = "mask",
     ) -> tuple[list[list[Any]], list[str]]:
-        tagged = {c["name"].casefold() for c in self._query_columns(ds) if c.get("pii")}
-        pii_col_indices: set[int] = set()
-        if tagged:
-            try:
-                tree = guard_readonly(sql, dialect)
-                select = tree.find(exp.Select)
-                if select is not None:
-                    for idx, proj in enumerate(select.expressions):
-                        if idx >= len(columns):
-                            break
-                        if isinstance(proj, exp.Star):
-                            continue
-                        for col_expr in proj.find_all(exp.Column):
-                            if col_expr.name and col_expr.name.casefold() in tagged:
-                                pii_col_indices.add(idx)
-                                break
-            except Exception:  # noqa: BLE001
-                pass
-            for idx, col in enumerate(columns):
-                if col.casefold() in tagged:
-                    pii_col_indices.add(idx)
+        query_cols = self._query_columns(ds)
+        pii_col_indices = pii_select_indices(sql, query_cols, dialect, columns)
         masked_indices = sorted(pii_col_indices)
         if not masked_indices:
             return rows, []
@@ -2621,8 +2624,7 @@ class OntologyService:
         eff_policy = (policy or getattr(self.settings, "execution_policy", None) or "explore").strip().lower()
         if eff_policy not in ("explore", "verify", "report"):
             raise OntologyError(f"Unknown execution policy {eff_policy!r}; choose from explore, verify, report.")
-        ds = self.ds(datasource)
-        self._check_access(principal=principal, datasource=ds["name"], tool="run_sql")
+        ds = self._authorize_ds("run_sql", datasource, principal=principal)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
             if eff_policy == "report":
@@ -2765,7 +2767,7 @@ class OntologyService:
         return out
 
     def save_example_query(self, question: str, sql: str, note: str | None = None, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("save_example_query", datasource)
         check = self._validator(ds).validate(sql, probe=False)
         if not check["valid"]:
             raise OntologyError("Not saved; the SQL does not validate: " + "; ".join(check["errors"]))
@@ -2793,7 +2795,7 @@ class OntologyService:
         self, datasource: str | None = None, fmt: str = "yaml", known_entities: bool = False,
         known_entities_limit: int = KNOWN_ENTITIES_LIMIT,
     ) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("export_ontology", datasource)
         tables = self.store.tables(ds["id"])
         known: dict[str, Any] = {}
         if known_entities:
@@ -2866,7 +2868,7 @@ class OntologyService:
         return out
 
     def import_ontology(self, document: str, datasource: str | None = None) -> dict[str, Any]:
-        ds = self.ds(datasource)
+        ds = self._authorize_ds("import_ontology", datasource)
         try:
             doc = yaml.safe_load(document)
         except yaml.YAMLError as exc:
@@ -2993,6 +2995,7 @@ class OntologyService:
 
     # ===================================================== ChatGPT search/fetch
     def fetch_document(self, doc_id: str) -> dict[str, Any]:
+        self._check_access(tool="fetch")
         kind, _, rid = doc_id.partition(":")
         if kind == "source":
             data = self.knowledge.get_source(rid)
@@ -3017,6 +3020,7 @@ class OntologyService:
         raise OntologyError(f"Unknown document id {doc_id!r}.")
 
     def search_documents(self, query: str) -> list[dict[str, Any]]:
+        self._check_access(tool="search")
         results = []
         for ds in self.store.datasources():
             for hit in self._search(ds, query, limit=10):
