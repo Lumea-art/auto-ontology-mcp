@@ -62,7 +62,7 @@ Role tool sets (`security.ROLE_TOOLS`): `viewer` gets the read-only tools, `anal
   ```
 
   MCP: `verify_source_authority(source_id=3, authority="secondary", verified_by="Data Steward")`.
-- `audit_rules` classifies rules into `enforced_rules` (`required`, `enum`, `pattern`), `stored_only_rules` (`subclass_of`, `disjoint_with`, `cardinality`, `unit`, `iri`, `same_as`), and lists `violating_rows`:
+- `audit_rules` classifies rules into `enforced_rules` (`required`, `enum`, `pattern`), `stored_only_rules` (`subclass_of`, `disjoint_with`, `cardinality`, `unit`, `iri`, `same_as`), and lists `violating_rows`. Patterns use Ontology Anything's Rust regex syntax: Unicode classes such as `\p{Lu}` and `\P{N}` are checked, the older `{"params": {"pattern": ...}}` form is read too, and a pattern Python cannot express (such as the script class `\p{Han}`) is skipped and listed in `stored_only_rules` with `reason: pattern_not_supported`, as Ontology Anything skips patterns it cannot compile:
 
   ```bash
   auto-ontology-mcp audit-rules --entity Person

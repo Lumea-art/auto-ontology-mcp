@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-import re
 import sqlite3
 from typing import Annotated, Any, Callable, Literal
 
@@ -877,11 +876,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         entity: Annotated[str | None, Field(description="Only this knowledge entity (default: all).")] = None,
     ) -> dict[str, Any]:
         """Validate knowledge records against their entities' rules (required, enum, pattern): lists enforced rules, rules only stored, and each violating row. Use after add_records or ingest_ontology_anything, and before trusting a report on that entity."""
-        try:
-            return svc.knowledge.audit_rules(entity)
-        except re.error as exc:
-            logger.warning("audit_rules: bad pattern: %s", exc)
-            raise ToolError(f"audit_rules could not read a pattern rule ({exc}). Fix that entity's pattern with define_entity.") from exc
+        return svc.knowledge.audit_rules(entity)
 
     @tool(WRITE, title="Verify a source's authority (admin)")
     def verify_source_authority(
