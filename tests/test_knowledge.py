@@ -664,4 +664,50 @@ async def test_ontology_anything_contract_1_3_and_fullwidth_temporal(settings):
     assert rel["valid_until"] == "2025-12-31"
 
 
+@pytest.mark.asyncio
+async def test_ontology_anything_hoisted_pattern_constraint_enforced(settings):
+    """Upstream OA-162 hoists top-level `pattern` on pattern constraints; verify ingestion, export, and audit_rules."""
+    constraint = {"kind": "pattern", "pattern": "^[A-Z]{2,5}$", "params": {"pattern": "^[A-Z]{2,5}$"}}
+    svc = OntologyService(settings)
+    mcp = build_server(settings, svc)
+    async with Client(mcp) as client:
+        await client.call_tool(
+            "define_entity",
+            {
+                "name": "Company",
+                "table": "companies",
+                "description": "Registered company",
+                "keys": ["ticker"],
+                "columns": [
+                    {
+                        "name": "ticker",
+                        "type": "text",
+                        "display_name": "Ticker",
+                        "required": True,
+                        "key": True,
+                        "constraints": [constraint],
+                    },
+                ],
+            },
+        )
+        await client.call_tool(
+            "add_records",
+            {
+                "entity": "Company",
+                "source": {"title": "Listings", "kind": "csv"},
+                "records": [{"ticker": "ACME"}, {"ticker": "bad-123"}],
+            },
+        )
+
+    company = svc.get_term("Company", datasource="knowledge")
+    cols = {c["name"]: c for c in company["knowledge"]["columns"]}
+    assert cols["ticker"]["constraints"] == [constraint]
+
+    audit = svc.knowledge.audit_rules("Company")
+    assert any(r["column"] == "ticker" and r["rule"] == "pattern" and r["value"] == "^[A-Z]{2,5}$" for r in audit["enforced_rules"])
+    violating = [v["value"] for v in audit["violating_rows"] if v["column"] == "ticker" and v["rule"] == "pattern"]
+    assert violating == ["bad-123"]
+
+
+
 

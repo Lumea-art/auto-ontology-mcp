@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import sqlite3
 from typing import Annotated, Any, Callable, Literal
@@ -271,7 +272,21 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
                     return fn
             elif TOOL_GROUPS[fn.__name__] not in settings.toolsets:
                 return fn  # not exposed; the function stays importable for tests
-            return mcp.tool(annotations=annotations, **kw)(_tool_errors(fn))
+            sig = inspect.signature(fn)
+
+            @functools.wraps(fn)
+            def guarded(*args: Any, **kwargs: Any) -> Any:
+                bound = sig.bind_partial(*args, **kwargs)
+                ds_arg = bound.arguments.get("datasource")
+                if fn.__name__ == "add_datasource" and not ds_arg:
+                    ds_arg = bound.arguments.get("name")
+                svc._check_access(
+                    datasource=ds_arg if isinstance(ds_arg, str) and ds_arg else None,
+                    tool=fn.__name__,
+                )
+                return fn(*args, **kwargs)
+
+            return mcp.tool(annotations=annotations, **kw)(_tool_errors(guarded))
 
         return deco
 

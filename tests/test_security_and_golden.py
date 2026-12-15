@@ -200,3 +200,121 @@ def test_credential_store_and_safe_plaintext_url_migration(settings, tmp_path: P
     svc.connections.forget(svc.store.datasource_by_name("local_app")["id"])
     res = svc.run_sql("SELECT id, v FROM t", datasource="local_app")
     assert res["rows"] == [[1, "hello"]]
+
+
+@pytest.mark.asyncio
+async def test_rbac_enforced_across_all_service_and_mcp_tools(settings, tmp_path: Path):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from auto_ontology_mcp.server import build_server
+
+    db_a = tmp_path / "sales.sqlite"
+    db_b = tmp_path / "hr.sqlite"
+    db_c = tmp_path / "rogue.sqlite"
+    for p in (db_a, db_b, db_c):
+        con = sqlite3.connect(p)
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        con.execute("INSERT INTO items VALUES (1, 'ok')")
+        con.commit()
+        con.close()
+
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "default_deny": True,
+                "users": {
+                    "alice": {"role": "viewer", "datasources": ["sales"], "token": "tok-alice"},
+                    "bob": {"role": "admin", "datasources": ["*"], "token": "tok-bob"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    admin_svc = OntologyService(replace(settings, access_policy_path=policy_file, user="bob"))
+    admin_svc.add_datasource("sales", f"sqlite:///{db_a}", scan=True)
+    admin_svc.add_datasource("hr", f"sqlite:///{db_b}", scan=True)
+
+    viewer_settings = replace(settings, access_policy_path=policy_file, user="alice")
+    viewer_svc = OntologyService(viewer_settings)
+
+    # Direct service calls: viewer cannot add_datasource or describe forbidden datasource.
+    with pytest.raises(OntologyError, match="not permitted to use tool 'add_datasource'"):
+        viewer_svc.add_datasource("rogue", f"sqlite:///{db_c}", scan=True)
+    assert viewer_svc.store.datasource_by_name("rogue") is None
+
+    with pytest.raises(OntologyError, match="not permitted to access datasource 'hr'"):
+        viewer_svc.describe_table("items", datasource="hr")
+
+    assert viewer_svc.describe_table("items", datasource="sales")["table"] == "items"
+
+    # MCP server calls: viewer is blocked from write tools (including knowledge tools) and forbidden datasources.
+    mcp = build_server(viewer_settings, viewer_svc)
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="not permitted to use tool 'add_datasource'"):
+            await client.call_tool("add_datasource", {"name": "rogue", "url": f"sqlite:///{db_c}"})
+        with pytest.raises(ToolError, match="not permitted to use tool 'define_entity'"):
+            await client.call_tool(
+                "define_entity",
+                {"name": "Note", "columns": [{"name": "title", "type": "text"}]},
+            )
+        with pytest.raises(ToolError, match="not permitted to access datasource 'hr'"):
+            await client.call_tool("describe_table", {"table": "items", "datasource": "hr"})
+        ok = await client.call_tool("run_sql", {"sql": "SELECT id, name FROM items", "datasource": "sales"})
+        assert ok.data["rows"] == [[1, "ok"]]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "WITH c AS (SELECT email AS contact FROM customers) SELECT contact FROM c",
+        "SELECT t.contact FROM (SELECT email AS contact FROM customers) t",
+        "WITH a AS (SELECT email AS x FROM customers), b AS (SELECT UPPER(x) AS y FROM a) SELECT y FROM b",
+    ],
+)
+def test_pii_mask_and_block_through_cte_or_subquery(settings, tmp_path: Path, query: str):
+    db = tmp_path / "people_cte.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT, tier TEXT)")
+    con.execute("INSERT INTO customers VALUES (1, 'alice@secret.test', 'gold')")
+    con.commit()
+    con.close()
+
+    svc_mask = OntologyService(replace(settings, pii_result_mode="mask"))
+    svc_mask.add_datasource("crm", f"sqlite:///{db}", scan=True)
+    res_mask = svc_mask.run_sql(query, datasource="crm")
+    assert res_mask["rows"] == [["***"]]
+    assert len(res_mask["pii_masked_columns"]) == 1
+
+    svc_redact = OntologyService(replace(settings, pii_result_mode="redact"))
+    res_redact = svc_redact.run_sql(query, datasource="crm")
+    assert res_redact["rows"] == [["[REDACTED]"]]
+
+    svc_block = OntologyService(replace(settings, pii_result_mode="block"))
+    with pytest.raises(OntologyError, match="blocked by PII result policy"):
+        svc_block.run_sql(query, datasource="crm")
+
+
+def test_pii_union_and_safe_count(settings, tmp_path: Path):
+    db = tmp_path / "people_union.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT, tier TEXT)")
+    con.execute("INSERT INTO customers VALUES (1, 'alice@secret.test', 'gold')")
+    con.commit()
+    con.close()
+
+    svc_mask = OntologyService(replace(settings, pii_result_mode="mask"))
+    svc_mask.add_datasource("crm", f"sqlite:///{db}", scan=True)
+
+    union_res = svc_mask.run_sql(
+        "SELECT tier AS val FROM customers UNION ALL SELECT email AS val FROM customers",
+        datasource="crm",
+    )
+    assert union_res["rows"] == [["***"], ["***"]]
+
+    count_res = svc_mask.run_sql("SELECT COUNT(email) AS cnt FROM customers", datasource="crm")
+    assert count_res["rows"] == [[1]]
+    assert "pii_masked_columns" not in count_res
+
