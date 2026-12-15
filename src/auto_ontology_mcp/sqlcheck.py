@@ -1267,11 +1267,7 @@ def _column_lineage(
     return sources, output
 
 
-def _pii_lineage(
-    tree: exp.Expression, columns: list[dict[str, Any]], reads: Callable[[exp.Expression], Iterable[exp.Column]]
-) -> Callable[[exp.Column], set[str]]:
-    """The PII columns that feed a column of a qualified *tree*; *reads* picks what a projection takes from it."""
-    sources, _ = _column_lineage(tree, reads)
+def _pii_ref_matcher(columns: list[dict[str, Any]]) -> Callable[[_Ref], set[str]]:
     by_table: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for c in columns:
         by_table.setdefault((c["table_name"].casefold(), c["name"].casefold()), []).append(c)
@@ -1289,7 +1285,73 @@ def _pii_lineage(
         # What is not a column of the catalog counts as every PII column of its name.
         return {label(c) for c in hits if c.get("pii")} if hits else by_name(name)
 
+    return tagged
+
+
+def _pii_lineage(
+    tree: exp.Expression, columns: list[dict[str, Any]], reads: Callable[[exp.Expression], Iterable[exp.Column]]
+) -> Callable[[exp.Column], set[str]]:
+    """The PII columns that feed a column of a qualified *tree*; *reads* picks what a projection takes from it."""
+    sources, _ = _column_lineage(tree, reads)
+    tagged = _pii_ref_matcher(columns)
     return lambda column: set().union(*(tagged(ref) for ref in sources(column)))
+
+
+def pii_select_indices(
+    sql: str,
+    columns: list[dict[str, Any]],
+    dialect: str | None,
+    result_columns: list[str],
+) -> set[int]:
+    """Return 0-based indices of *result_columns* whose values come from PII columns,
+    tracing through CTEs, subqueries, aliases, and set operations."""
+    tagged_names = {c["name"].casefold() for c in columns if c.get("pii")}
+    if not tagged_names:
+        return set()
+    indices: set[int] = set()
+    qualified = False
+    try:
+        tree = parse_one(sql, dialect)
+        if dialect == "sqlite":
+            _quoted_strings(tree, columns)
+        analysis = analyze(tree, columns, dialect)
+        if analysis.qualified:
+            qualified = True
+            _, output = _column_lineage(analysis.tree, _value_columns)
+            tagged = _pii_ref_matcher(columns)
+            selects = analysis.tree.selects if isinstance(analysis.tree, (exp.Select, exp.SetOperation)) else []
+            for idx in range(len(result_columns)):
+                if any(tagged(ref) for ref in output(idx)):
+                    indices.add(idx)
+                    continue
+                if idx < len(selects) and any(
+                    isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count)
+                    for n in selects[idx].walk()
+                ):
+                    indices.add(idx)
+    except Exception:  # noqa: BLE001
+        pass
+
+    if not qualified:
+        try:
+            raw_tree = parse_one(sql, dialect)
+            select = raw_tree if isinstance(raw_tree, exp.Select) else raw_tree.find(exp.Select)
+            if select is not None:
+                for idx, proj in enumerate(select.expressions):
+                    if idx >= len(result_columns):
+                        break
+                    if isinstance(proj, exp.Star):
+                        continue
+                    for col_expr in _value_columns(proj):
+                        if col_expr.name and col_expr.name.casefold() in tagged_names:
+                            indices.add(idx)
+                            break
+        except Exception:  # noqa: BLE001
+            pass
+        for idx, col in enumerate(result_columns):
+            if col.casefold() in tagged_names:
+                indices.add(idx)
+    return indices
 
 
 def _assumed_columns(query: exp.Expression, columns: list[dict[str, Any]]) -> list[dict[str, Any]]:

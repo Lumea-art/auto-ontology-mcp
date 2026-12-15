@@ -72,9 +72,11 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     host = args.host or settings.host
     port = args.port or settings.port
+    svc = mcp.service  # type: ignore[attr-defined]
+    access_policy = getattr(svc, "_access_policy", None)
     middleware = []
-    if settings.token:
-        middleware.append(Middleware(TokenMiddleware, token=settings.token))
+    if settings.token or access_policy is not None:
+        middleware.append(Middleware(TokenMiddleware, token=settings.token, access_policy=access_policy))
     elif host not in ("127.0.0.1", "localhost", "::1"):
         print(
             "WARNING: serving on a non-local address without a token. Anyone who can reach this port can read "
@@ -82,7 +84,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
     print(f"auto-ontology-mcp {__version__} on http://{host}:{port}/mcp", file=sys.stderr)
-    if settings.token:
+    if settings.token or access_policy is not None:
         print(f"  token required: Authorization: Bearer <token>, ?key=<token>, or http://{host}:{port}/<token>/mcp", file=sys.stderr)
     mcp.run(
         transport="http",
@@ -93,7 +95,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         stateless_http=args.stateless,
         # Without a token, only accept requests addressed to localhost (DNS-rebinding
         # protection). With a token, tunnel hostnames must get through.
-        host_origin_protection=False if settings.token else "auto",
+        host_origin_protection=False if (settings.token or access_policy is not None) else "auto",
     )
 
 
