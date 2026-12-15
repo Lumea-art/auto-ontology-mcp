@@ -6,12 +6,80 @@ Explicitly separates formal mapping verification (Meta Ontology Lean) from live 
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import TYPE_CHECKING, Any
 
+from .errors import OntologyError
 from .impact import ingest_document_revision
 
 if TYPE_CHECKING:  # pragma: no cover
     from .service import OntologyService
+
+
+logger = logging.getLogger(__name__)
+
+OA_KEYS = ("source", "entities", "records", "concepts", "passages", "glossary", "held")
+LEAN_KEYS = ("term_relations", "relationships", "joins")
+
+
+def _need(items: Any, where: str, keys: tuple[str, ...], fix: str) -> None:
+    if items is None:
+        return
+    if not isinstance(items, list):
+        raise OntologyError(f"{where} must be a list. {fix}")
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise OntologyError(f"{where}[{i}] must be an object. {fix}")
+        missing = [k for k in keys if not item.get(k)]
+        if missing:
+            raise OntologyError(f"{where}[{i}] is missing {', '.join(missing)}. {fix}")
+
+
+def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
+    """Parse and check an Ontology Anything ('ontology_anything') or Meta Ontology Lean ('lean') JSON payload.
+
+    Raises OntologyError naming what to fix, so a client never sees a bare KeyError or JSON traceback."""
+    if kind == "lean":
+        label, keys, hint = "Meta Ontology Lean mappings", LEAN_KEYS, "the JSON 'meta-ontology-lean' exports"
+    else:
+        label, keys, hint = "Ontology Anything payload", OA_KEYS, "the output of 'ontology-anything -f auto_ontology_mcp'"
+    if isinstance(text, dict):
+        data: Any = text
+    else:
+        if not (text or "").strip():
+            raise OntologyError(f"The {label} is empty. Pass {hint}.")
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise OntologyError(f"The {label} is not valid JSON ({exc}). Pass {hint} unchanged.") from exc
+    if not isinstance(data, dict):
+        raise OntologyError(f"The {label} must be a JSON object with any of: {', '.join(keys)}.")
+    if not any(data.get(k) for k in keys):
+        raise OntologyError(f"The {label} has nothing to apply: give at least one of {', '.join(keys)}.")
+    if kind == "lean":
+        rels = data.get("term_relations")
+        _need(rels, "term_relations", ("relation", "target"), "Each needs name, relation and target.")
+        for i, rel in enumerate(rels or []):
+            if not (rel.get("name") or rel.get("source_term") or rel.get("from")):
+                raise OntologyError(f"term_relations[{i}] is missing name (the source Term).")
+        joins_key = "relationships" if data.get("relationships") else "joins"
+        _need(data.get(joins_key), joins_key, ("source", "target"), "Each needs source and target as 'table.column'.")
+    else:
+        if data.get("source") is not None and not isinstance(data["source"], dict):
+            raise OntologyError("source must be an object such as {\"title\": ..., \"uri\": ...}.")
+        _need(data.get("entities"), "entities", ("name",), "Each entity needs a name and columns.")
+        _need(data.get("concepts"), "concepts", ("name",), "Each concept needs a name.")
+        _need(data.get("passages"), "passages", ("text",), "Each passage needs its text.")
+        if data.get("passages") and not data.get("source"):
+            raise OntologyError("passages need a source: add source with at least a title or uri.")
+        recs = data.get("records")
+        if isinstance(recs, list):
+            _need(recs, "records", ("entity",), "Use {\"Entity\": [rows]} or [{\"entity\": ..., \"records\": [rows]}].")
+        elif recs is not None and not isinstance(recs, dict):
+            raise OntologyError("records must map an entity name to its rows.")
+    logger.info("trilogy: parsed %s with %s", label, ", ".join(k for k in keys if data.get(k)))
+    return data
 
 
 def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) -> dict[str, Any]:

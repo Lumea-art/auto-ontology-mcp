@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from . import vault
 from .errors import KnowledgeError
+from .rust_regex import compile_pattern
 from .naming import (
     clean_label,
     find_term,
@@ -600,6 +601,15 @@ def coerce(value: Any, ctype: str) -> Any:
             raise KnowledgeError(f"{value!r} is not a date-time; use ISO 8601 (2026-11-06T14:30)") from exc
     raise KnowledgeError(f"unsupported type {ctype}")
 
+
+def _constraint_pattern(item: Any) -> str | None:
+    """The regex of a pattern constraint: {'pattern': ...}, or the older {'params': {'pattern': ...}} form."""
+    if not isinstance(item, dict):
+        return None
+    pat = item.get("pattern")
+    if pat is None and isinstance(item.get("params"), dict):
+        pat = item["params"].get("pattern")
+    return pat if isinstance(pat, str) and pat else None
 
 class Knowledge:
     def __init__(self, svc: "OntologyService") -> None:
@@ -2012,14 +2022,17 @@ class Knowledge:
                     if cons:
                         cons_list = cons if isinstance(cons, list) else [cons]
                         for citem in cons_list:
-                            if isinstance(citem, dict) and isinstance(citem.get("pattern"), str):
-                                pat = citem["pattern"]
+                            pat = _constraint_pattern(citem)
+                            rx = compile_pattern(pat) if pat is not None else None
+                            if rx is not None:
                                 ent_enforced.append({"entity": t["name"], "column": cname, "rule": "pattern", "value": pat})
-                                rx = re.compile(pat)
                                 for r in rows:
                                     val = r.get(cname)
                                     if val is not None and not rx.search(str(val)):
                                         ent_violations.append({"entity": t["name"], "table": table, "row_id": r.get("id"), "column": cname, "rule": "pattern", "value": val, "expected": pat})
+                            elif pat is not None:
+                                # Like Ontology Anything, a pattern this engine cannot compile is skipped, not fatal.
+                                ent_stored.append({"entity": t["name"], "column": cname, "rule": "pattern", "value": pat, "reason": "pattern_not_supported"})
                             else:
                                 ent_stored.append({"entity": t["name"], "column": cname, "rule": "constraints", "value": citem})
                     for k in STORED_ONLY_KEYS:

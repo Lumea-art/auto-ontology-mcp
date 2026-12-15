@@ -94,7 +94,8 @@ def test_grounded_answer_korean_and_english_revenue_and_promotion(settings, tmp_
 # ----------------------------------------------------------------- Criterion 9: Change Detection & Selective Revalidation
 
 
-def test_document_deduplication_revision_impact_and_selective_revalidation(settings, tmp_path: Path):
+def build_sales_service(settings, tmp_path: Path) -> OntologyService:
+    """Sales db with an orders and a regions golden query and report each (shared with test_mcp_trilogy_tools)."""
     db = tmp_path / "sales.sqlite"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, amount REAL, status TEXT)")
@@ -128,6 +129,12 @@ def test_document_deduplication_revision_impact_and_selective_revalidation(setti
     svc.save_example_query("Total order amount", "SELECT SUM(amount) FROM orders", datasource="sales")
     register_report(svc, "Monthly Orders Report", "SELECT SUM(amount) AS total FROM orders", datasource="sales", terms=["Order", "NetRevenue"])
     register_report(svc, "Region Directory Report", "SELECT name FROM regions", datasource="sales", terms=["Region"])
+    return svc
+
+
+def test_document_deduplication_revision_impact_and_selective_revalidation(settings, tmp_path: Path):
+    svc = build_sales_service(settings, tmp_path)
+    db = tmp_path / "sales.sqlite"
 
     # 1. Document ingestion + exact re-ingestion deduplication (0 duplicates).
     src_v1 = {"title": "Promo Guide", "uri": "doc://promo-guide", "original_text": "# Promo\n10% off."}

@@ -6,55 +6,72 @@ from auto_ontology_mcp.service import OntologyService
 from auto_ontology_mcp.trilogy import apply_meta_ontology_lean, ingest_ontology_anything, query_trilogy
 
 
+# Stage I: Ontology Anything extraction payload (two groups + ontology rules + held fact). Shared with test_mcp_trilogy_tools.
+OA_PAYLOAD: dict = {
+    "source": {
+        "title": "Q4 Staff & Promo Extract",
+        "kind": "pdf",
+        "uri": "oa://q4-staff-promo",
+        "authority": "primary",
+        "original_text": "# Staff\nAda and Grace are in both HR and Sales.",
+    },
+    "entities": [
+        {
+            "name": "Person",
+            "table": "persons",
+            "columns": [
+                {"name": "name", "type": "text", "required": True},
+                {"name": "tier", "type": "text", "enum": ["gold", "silver"]},
+            ],
+            "keys": ["name"],
+            "ontology": {"subclass_of": "Agent"},
+        },
+        {
+            "name": "Employee",
+            "table": "employees",
+            "columns": [
+                {"name": "name", "type": "text", "required": True},
+                {"name": "dept", "type": "text"},
+            ],
+            "keys": ["name"],
+        },
+    ],
+    "records": {
+        "Person": [
+            {"name": "Ada", "tier": "gold", "_status": "authorized", "_locator": "p.1"},
+            {"name": "Grace", "tier": "bronze", "_status": "authorized", "_locator": "p.2"},  # violates enum!
+        ],
+        "Employee": [
+            {"name": "Ada", "dept": "Analytics", "_status": "authorized", "_locator": "p.1"},
+            {"name": "Grace", "dept": "Finance", "_status": "authorized", "_locator": "p.2"},
+        ],
+    },
+    "passages": [
+        {"heading": "Staff", "locator": "p.1", "text": "Ada leads Analytics; Grace leads Finance.", "terms": ["Person", "Employee"]}
+    ],
+    "held": [{"claim": "Linus may join Q1", "reason": "unconfirmed"}],
+}
+
+# Meta Ontology Lean checked mapping export. Shared with test_mcp_trilogy_tools.
+MOL_PAYLOAD: dict = {
+    "term_relations": [
+        {"name": "Person", "relation": "same_as", "target": "Employee", "proof_id": "lean_thm_person_emp"}
+    ],
+    "relationships": [
+        {
+            "source": "persons.name",
+            "target": "employees.name",
+            "description": "Person same_as Employee (checked in Lean)",
+            "proof_id": "lean_thm_join_name",
+        }
+    ],
+}
+
+
 def test_trilogy_full_flow_and_separate_mapping_vs_data_verification(settings):
     svc = OntologyService(settings)
 
-    # Stage I: Ontology Anything extraction payload (two groups + ontology rules + held fact).
-    oa_payload = {
-        "source": {
-            "title": "Q4 Staff & Promo Extract",
-            "kind": "pdf",
-            "uri": "oa://q4-staff-promo",
-            "authority": "primary",
-            "original_text": "# Staff\nAda and Grace are in both HR and Sales.",
-        },
-        "entities": [
-            {
-                "name": "Person",
-                "table": "persons",
-                "columns": [
-                    {"name": "name", "type": "text", "required": True},
-                    {"name": "tier", "type": "text", "enum": ["gold", "silver"]},
-                ],
-                "keys": ["name"],
-                "ontology": {"subclass_of": "Agent"},
-            },
-            {
-                "name": "Employee",
-                "table": "employees",
-                "columns": [
-                    {"name": "name", "type": "text", "required": True},
-                    {"name": "dept", "type": "text"},
-                ],
-                "keys": ["name"],
-            },
-        ],
-        "records": {
-            "Person": [
-                {"name": "Ada", "tier": "gold", "_status": "authorized", "_locator": "p.1"},
-                {"name": "Grace", "tier": "bronze", "_status": "authorized", "_locator": "p.2"},  # violates enum!
-            ],
-            "Employee": [
-                {"name": "Ada", "dept": "Analytics", "_status": "authorized", "_locator": "p.1"},
-                {"name": "Grace", "dept": "Finance", "_status": "authorized", "_locator": "p.2"},
-            ],
-        },
-        "passages": [
-            {"heading": "Staff", "locator": "p.1", "text": "Ada leads Analytics; Grace leads Finance.", "terms": ["Person", "Employee"]}
-        ],
-        "held": [{"claim": "Linus may join Q1", "reason": "unconfirmed"}],
-    }
-    ing = ingest_ontology_anything(svc, oa_payload)
+    ing = ingest_ontology_anything(svc, OA_PAYLOAD)
     assert ing["stage"] == "ontology_anything_ingest"
     assert set(ing["entities_defined"]) == {"Person", "Employee"}
     assert ing["held_facts_count"] == 1
@@ -62,25 +79,12 @@ def test_trilogy_full_flow_and_separate_mapping_vs_data_verification(settings):
     assert ing["rule_audit"]["violating_rows"][0]["value"] == "bronze"
 
     # Re-ingesting identical Ontology Anything output deduplicates cleanly.
-    ing_dup = ingest_ontology_anything(svc, oa_payload)
+    ing_dup = ingest_ontology_anything(svc, OA_PAYLOAD)
     assert ing_dup["deduplicated"] is True
     assert ing_dup["document_status"] == "unchanged"
 
     # Stage II: Meta Ontology Lean checked mapping export.
-    mol_payload = {
-        "term_relations": [
-            {"name": "Person", "relation": "same_as", "target": "Employee", "proof_id": "lean_thm_person_emp"}
-        ],
-        "relationships": [
-            {
-                "source": "persons.name",
-                "target": "employees.name",
-                "description": "Person same_as Employee (checked in Lean)",
-                "proof_id": "lean_thm_join_name",
-            }
-        ],
-    }
-    applied = apply_meta_ontology_lean(svc, mol_payload, datasource="knowledge")
+    applied = apply_meta_ontology_lean(svc, MOL_PAYLOAD, datasource="knowledge")
     assert applied["mapping_verification"]["layer"] == "lean_mapping_verified"
     assert len(applied["mapping_verification"]["joins_applied"]) == 1
     assert applied["data_verification"]["layer"] == "runtime_data_check"
