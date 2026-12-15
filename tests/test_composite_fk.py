@@ -19,28 +19,37 @@ INSERT INTO children VALUES (1, 1);
 """
 
 
-def _scan(settings, tmp_path):
-    path = tmp_path / "composite.sqlite"
+def _service(settings, tmp_path, name, ddl):
+    path = tmp_path / f"{name}.sqlite"
     con = sqlite3.connect(path)
-    con.executescript(DDL)
+    con.executescript(ddl)
     con.commit()
     con.close()
     svc = OntologyService(settings)
-    svc.add_datasource("c", f"sqlite:///{path}")
+    svc.add_datasource(name, f"sqlite:///{path}")
     return svc
+
+
+def _scan(settings, tmp_path):
+    return _service(settings, tmp_path, "c", DDL)
 
 
 def _rels(svc):
     return {r["source"]: r for r in svc.list_relationships(status="all")["relationships"]}
 
 
+def _names(row):
+    return [member if isinstance(member, str) else member["name"] for member in row.get("constraints") or []]
+
+
 def test_declared_composite_key_marks_both_pairs_as_one_constraint(settings, tmp_path):
     rels = _rels(_scan(settings, tmp_path))
 
-    key = rels["lines.a"]["constraint"]
-    assert key == rels["lines.b"]["constraint"]
-    assert "lines(a, b)" in key and "pairs(x, y)" in key
-    assert "constraint" not in rels["children.p"]
+    assert _names(rels["lines.a"]) == _names(rels["lines.b"])
+    name = _names(rels["lines.a"])[0]
+    assert "lines(a, b)" in name and "pairs(x, y)" in name
+    # A single-column key is one constraint too, so a pair it shares with another key is named twice.
+    assert _names(rels["children.p"]) == ["children(p) → parents(id)"]
 
 
 def test_join_path_emits_every_column_of_the_key(settings, tmp_path):
@@ -63,10 +72,17 @@ def test_a_partial_composite_join_is_reported(settings, tmp_path):
     warnings = [w for w in svc.validate_sql(partial)["warnings"] if "composite" in w]
     assert warnings and "lines.b = pairs.y" in warnings[0]
 
+
+def test_a_rejected_pair_silences_the_composite_warning(settings, tmp_path):
+    svc = _scan(settings, tmp_path)
+    svc.set_relationship("reject", source="lines.a", target="pairs.x")
+
+    out = svc.validate_sql("SELECT * FROM lines l JOIN pairs p ON l.b = p.y")
+    assert not any("composite" in w for w in out["warnings"])
+
+
 def test_two_composite_keys_on_the_same_columns_stay_two_joins(settings, tmp_path):
-    path = tmp_path / "two_targets.sqlite"
-    con = sqlite3.connect(path)
-    con.executescript("""
+    svc = _service(settings, tmp_path, "two", """
         CREATE TABLE pairs (x INTEGER, y INTEGER, PRIMARY KEY (x, y));
         CREATE TABLE pairs_archive (x INTEGER, y INTEGER, PRIMARY KEY (x, y));
         CREATE TABLE lines (line_id INTEGER PRIMARY KEY, a INTEGER, b INTEGER,
@@ -76,16 +92,12 @@ def test_two_composite_keys_on_the_same_columns_stay_two_joins(settings, tmp_pat
         INSERT INTO pairs_archive VALUES (1, 10);
         INSERT INTO lines VALUES (1, 1, 10);
     """)
-    con.commit()
-    con.close()
-    svc = OntologyService(settings)
-    svc.add_datasource("two", f"sqlite:///{path}")
 
-    constraints = {
-        r["constraint"] for r in svc.list_relationships(status="all")["relationships"]
-        if r["source"].startswith("lines")
+    names = {
+        name for r in svc.list_relationships(status="all")["relationships"]
+        if r["source"].startswith("lines") for name in _names(r)
     }
-    assert len(constraints) == 2
+    assert len(names) == 2
 
     assert [h["on"] for h in svc.find_join_path("lines", "pairs")["hops"]] == [
         "lines.a = pairs.x AND lines.b = pairs.y"
@@ -97,3 +109,62 @@ def test_two_composite_keys_on_the_same_columns_stay_two_joins(settings, tmp_pat
     partial = "SELECT * FROM lines l JOIN pairs_archive p ON l.a = p.x"
     warnings = [w for w in svc.validate_sql(partial)["warnings"] if "composite" in w]
     assert warnings and "lines.b = pairs_archive.y" in warnings[0]
+
+
+def test_keys_sharing_a_column_are_both_kept(settings, tmp_path):
+    """tenant_id is in both keys: the shared pair belongs to both and both keys are judged."""
+    svc = _service(settings, tmp_path, "tenant", """
+        CREATE TABLE users (tenant_id INTEGER, id INTEGER, name TEXT, PRIMARY KEY (tenant_id, id));
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, tenant_id INTEGER, buyer_id INTEGER, seller_id INTEGER,
+            FOREIGN KEY (tenant_id, buyer_id) REFERENCES users(tenant_id, id),
+            FOREIGN KEY (tenant_id, seller_id) REFERENCES users(tenant_id, id));
+        INSERT INTO users VALUES (1,1,'a'),(1,2,'b'),(2,1,'c'),(2,2,'d');
+        INSERT INTO orders VALUES (1,1,1,2),(2,2,2,1);
+    """)
+    rels = _rels(svc)
+    assert len(_names(rels["orders.tenant_id"])) == 2
+    assert len(_names(rels["orders.buyer_id"])) == 1
+    assert len(_names(rels["orders.seller_id"])) == 1
+    shared = set(_names(rels["orders.tenant_id"]))
+    assert set(_names(rels["orders.buyer_id"])) | set(_names(rels["orders.seller_id"])) == shared
+
+    base = "SELECT * FROM orders o JOIN users u ON "
+    for complete in (
+        "o.tenant_id = u.tenant_id AND o.buyer_id = u.id",
+        "o.tenant_id = u.tenant_id AND o.seller_id = u.id",
+    ):
+        assert not any("composite" in w for w in svc.validate_sql(base + complete)["warnings"]), complete
+
+    for half, missing in (("o.buyer_id = u.id", "orders.tenant_id = users.tenant_id"),
+                          ("o.seller_id = u.id", "orders.tenant_id = users.tenant_id")):
+        warnings = [w for w in svc.validate_sql(base + half)["warnings"] if "composite" in w]
+        assert warnings and missing in warnings[0], (half, warnings)
+
+    hops = svc.find_join_path("orders", "users")["hops"]
+    assert len(hops) == 1
+    assert hops[0]["on"] in (
+        "orders.tenant_id = users.tenant_id AND orders.buyer_id = users.id",
+        "orders.tenant_id = users.tenant_id AND orders.seller_id = users.id",
+    )
+
+
+def test_a_single_column_key_sharing_a_pair_with_a_composite_one(settings, tmp_path):
+    svc = _service(settings, tmp_path, "shared", """
+        CREATE TABLE p (x INTEGER, y INTEGER, PRIMARY KEY (x, y));
+        CREATE TABLE a (id INTEGER PRIMARY KEY, a INTEGER REFERENCES p(x), b INTEGER,
+            FOREIGN KEY (a, b) REFERENCES p(x, y));
+        INSERT INTO p VALUES (1, 10);
+        INSERT INTO a VALUES (1, 1, 10);
+    """)
+    rels = _rels(svc)
+    assert len(_names(rels["a.a"])) == 2
+    assert len(_names(rels["a.b"])) == 1
+
+    # Complete for the single-column key, so the query is not warned about the composite one.
+    single = svc.validate_sql("SELECT * FROM a JOIN p ON a.a = p.x")
+    assert not any("composite" in w for w in single["warnings"])
+
+    # Only the second column: the composite key is half-used and says what is missing.
+    partial = svc.validate_sql("SELECT * FROM a JOIN p ON a.b = p.y")
+    warnings = [w for w in partial["warnings"] if "composite" in w]
+    assert warnings and "a.a = p.x" in warnings[0]

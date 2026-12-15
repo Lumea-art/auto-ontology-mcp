@@ -988,8 +988,9 @@ class OntologyService:
             "evidence": ev.get("reasons") or [],
             "description": r.get("description"),
         }
-        if r.get("constraint_name"):
-            view["constraint"] = r["constraint_name"]
+        names = [member["name"] for member in r.get("constraints") or []]
+        if names:
+            view["constraints"] = names
         if ev.get("trimmed"):
             view["trimmed"] = True  # keys match only with surrounding whitespace trimmed
         if ev.get("chance") is not None:
@@ -1010,18 +1011,25 @@ class OntologyService:
             groups[(r["source_table"], r["target_table"])].append(r)
         roles = []
         for (s, t), g in groups.items():
-            # A composite foreign key's rows are one join, not alternatives to each other.
-            by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            # One declared key is one join, not alternatives to each other; relationships no key
+            # lists are joins of their own. A pair shared by two keys shows in both.
+            by_key: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
             for r in g:
-                by_key[r.get("constraint_name") or f"rel:{r['id']}"].append(r)
+                members = r.get("constraints") or []
+                if not members:
+                    by_key[f"rel:{r['id']}"].append((0, r))
+                for member in members:
+                    by_key[member["name"]].append((member.get("position") or 0, r))
             if len(by_key) < 2:
                 continue
             entries = []
             for rows in by_key.values():
-                columns = ", ".join(r["source_column"] for r in rows)
-                role = rows[0].get("role") or "default"
-                default = ", DEFAULT" if any(r.get("is_default") for r in rows) else ""
-                entries.append(f"{columns} (role: {role}{default}) [{rows[0]['id']}]")
+                rows.sort(key=lambda item: item[0])
+                columns = ", ".join(r["source_column"] for _, r in rows)
+                first = rows[0][1]
+                role = first.get("role") or "default"
+                default = ", DEFAULT" if any(r.get("is_default") for _, r in rows) else ""
+                entries.append(f"{columns} (role: {role}{default}) [{first['id']}]")
             roles.append({"from": s, "to": t, "relationships": entries})
         return {
             "datasource": ds["name"],

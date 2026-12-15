@@ -37,17 +37,24 @@ class JoinGraph:
     def __init__(self, relationships: list[dict[str, Any]], tables: list[dict[str, Any]]) -> None:
         self.tables = {t["id"]: t for t in tables}
         self.adj: dict[str, list[tuple[str, dict[str, Any], str]]] = {t["id"]: [] for t in tables}
-        # A composite foreign key is one join: its rows share constraint_name and are emitted as
-        # one edge with every column pair, or the join would compare only part of the key.
-        groups: dict[str, list[dict[str, Any]]] = {}
+        # One declared key is one join: the pairs listing a key are emitted as one edge in the
+        # key's column order. A pair shared by two keys (tenant_id in a multi-tenant schema) is in
+        # both edges, and a relationship no key lists is an edge of its own.
+        groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for r in relationships:
             if r["status"] != "accepted":
                 continue
-            groups.setdefault(r.get("constraint_name") or f"rel:{r['id']}", []).append(r)
-        for rows in groups.values():
-            rel = dict(rows[0])
-            rel["pairs"] = [(row["source_column"], row["target_column"]) for row in rows]
-            rel["is_default"] = any(row.get("is_default") for row in rows)
+            members = r.get("constraints") or []
+            if not members:
+                groups[f"rel:{r['id']}"] = [(0, r)]
+                continue
+            for member in members:
+                groups.setdefault(member["name"], []).append((member.get("position") or 0, r))
+        for entries in groups.values():
+            entries.sort(key=lambda item: item[0])
+            rel = dict(entries[0][1])
+            rel["pairs"] = [(row["source_column"], row["target_column"]) for _, row in entries]
+            rel["is_default"] = any(row.get("is_default") for _, row in entries)
             s, t = rel["source_table_id"], rel["target_table_id"]
             if s == t:
                 continue  # self references are not join hops between tables
@@ -62,6 +69,7 @@ class JoinGraph:
                 0 if e[1].get("is_default") else 1,
                 e[1]["source_column"],
                 e[1].get("target_column") or "",
+                tuple(e[1].get("pairs") or ()),
             ),
         )
 

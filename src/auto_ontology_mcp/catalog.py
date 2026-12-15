@@ -893,6 +893,15 @@ class Scanner:
                 entry = folded.setdefault((schema, _ascii_fold(table)), {"name": table, "cols": {}, "pk": c.get("table_pk")})
                 entry["cols"].setdefault(_ascii_fold(col), col)
         with self.store.tx() as con:
+            # Keys are read again from the schema on every scan: forget the memberships of the
+            # tables this scan read, then record what is declared now.
+            for table_id in set(table_ids.values()):
+                con.execute(
+                    "DELETE FROM relationship_constraint WHERE relationship_id IN "
+                    "(SELECT r.id FROM relationship r JOIN catalog_column c ON c.id = r.source_column_id "
+                    "WHERE c.table_id = ?)",
+                    (table_id,),
+                )
             for t in extracted:
                 for fk in t["fks"]:
                     target_schema = fk.get("referred_schema") or t["schema"]
@@ -922,18 +931,16 @@ class Scanner:
                             "and its primary key is unknown"
                         )
                         continue
-                    # One foreign key over several columns is one join: its column pairs share a
-                    # name naming the whole key (schema, both tables, both column lists), so two keys
-                    # over the same columns pointing elsewhere stay two joins.
-                    constraint = None
-                    if len(constrained) > 1:
-                        source = f"{t['schema']}.{t['name']}" if t["schema"] else t["name"]
-                        parent = f"{target_schema}.{target}" if target_schema else target
-                        constraint = (
-                            f"{source}({', '.join(map(str, constrained))}) → "
-                            f"{parent}({', '.join(map(str, referred))})"
-                        )
-                    for src, dst in zip(constrained, referred):
+                    # One declared key is one join: its pairs are recorded under a name naming the
+                    # whole key (schema, both tables, both column lists). A pair shared by two keys
+                    # (tenant_id in a multi-tenant schema) is listed under both.
+                    source = f"{t['schema']}.{t['name']}" if t["schema"] else t["name"]
+                    parent = f"{target_schema}.{target}" if target_schema else target
+                    constraint = (
+                        f"{source}({', '.join(map(str, constrained))}) → "
+                        f"{parent}({', '.join(map(str, referred))})"
+                    )
+                    for position, (src, dst) in enumerate(zip(constrained, referred)):
                         s = index.get((t["schema"], t["name"], src))
                         d = index.get((target_schema, target, dst))
                         if not s or not d:
@@ -946,28 +953,33 @@ class Scanner:
                             (s["id"], d["id"]),
                         ).fetchone()
                         if row:
+                            rel_id = row["id"]
                             self.store.update(
                                 "relationship",
-                                row["id"],
-                                # A key that became single-column again must lose its old name.
+                                rel_id,
                                 {
                                     "origin": "declared", "status": "accepted", "confidence": 1.0,
-                                    "updated_at": now(), "constraint_name": constraint,
+                                    "updated_at": now(),
                                 },
                                 con,
                             )
                         else:
+                            rel_id = new_id("rel")
                             self.store.insert(
                                 "relationship",
                                 {
-                                    "id": new_id("rel"), "datasource_id": ds["id"], "source_column_id": s["id"],
+                                    "id": rel_id, "datasource_id": ds["id"], "source_column_id": s["id"],
                                     "target_column_id": d["id"], "origin": "declared", "status": "accepted",
                                     "confidence": 1.0, "evidence": {"reasons": ["declared foreign key constraint"]},
                                     "is_default": 1, "updated_at": now(),
-                                    **({"constraint_name": constraint} if constraint else {}),
                                 },
                                 con,
                             )
+                        con.execute(
+                            "INSERT OR REPLACE INTO relationship_constraint "
+                            "(relationship_id, constraint_name, position) VALUES (?, ?, ?)",
+                            (rel_id, constraint, position),
+                        )
 
     def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None, *, auto: bool = False) -> dict[str, Any]:
         """Apply *patterns* to the catalog's PII tags and withhold the values of tagged columns.
