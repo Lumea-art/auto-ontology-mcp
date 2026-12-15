@@ -17,6 +17,8 @@ import json
 from typing import Any
 from urllib.parse import parse_qs
 
+from .security import REQUEST_PRINCIPAL
+
 OPEN_PATHS = ("/health",)
 
 
@@ -61,6 +63,12 @@ class TokenMiddleware:
         if ok:
             if principal:
                 scope = dict(scope, principal=principal)
+                ctx_token = REQUEST_PRINCIPAL.set(principal)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    REQUEST_PRINCIPAL.reset(ctx_token)
+                return
             await self.app(scope, receive, send)
             return
         body = json.dumps({"error": "unauthorized", "hint": "Pass the server token as a Bearer header, ?key=, or a /<token>/mcp path."}).encode()

@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import subprocess
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,13 @@ logger = logging.getLogger(__name__)
 
 CRED_SCHEME = "cred://"
 KEYCHAIN_SERVICE = "auto-ontology-mcp"
+
+REQUEST_PRINCIPAL: ContextVar[str | None] = ContextVar("auto_ontology_principal", default=None)
+
+
+def current_principal(fallback: str | None = None) -> str | None:
+    """Return the per-request authenticated principal, falling back to *fallback*."""
+    return REQUEST_PRINCIPAL.get() or fallback
 
 READONLY_TOOLS = frozenset({
     "check_readiness",
