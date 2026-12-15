@@ -216,6 +216,52 @@ def cmd_answer(args: argparse.Namespace) -> None:
     )
 
 
+def _read_json_file(path: str) -> str:
+    from .service import OntologyError
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise OntologyError(f"File not found: {p}")
+    return p.read_text(encoding="utf-8")
+
+
+def cmd_trilogy(args: argparse.Namespace) -> None:
+    from .trilogy import apply_meta_ontology_lean, ingest_ontology_anything, parse_payload
+
+    svc = _service()
+    text = _read_json_file(args.file)
+    if args.trilogy_action == "ingest":
+        _print(ingest_ontology_anything(svc, parse_payload(text, "ontology_anything")))
+    else:
+        _print(apply_meta_ontology_lean(svc, parse_payload(text, "lean"), datasource=args.datasource))
+
+
+def cmd_impact(args: argparse.Namespace) -> None:
+    from .impact import analyze_impact, require_change_target, revalidate_change
+
+    target = {
+        "datasource": args.datasource,
+        "tables": args.table or None,
+        "columns": args.column or None,
+        "terms": args.term or None,
+        "source_id": args.source_id,
+    }
+    svc = _service()
+    if args.revalidate:
+        _print(revalidate_change(svc, **target))
+        return
+    require_change_target(target["tables"], target["columns"], target["terms"], target["source_id"])
+    _print(analyze_impact(svc, **target))
+
+
+def cmd_audit_rules(args: argparse.Namespace) -> None:
+    _print(_service().knowledge.audit_rules(args.entity))
+
+
+def cmd_verify_authority(args: argparse.Namespace) -> None:
+    _print(_service().knowledge.verify_source_authority(args.source_id, args.authority, args.by, args.note))
+
+
 def cmd_add(args: argparse.Namespace) -> None:
     svc = _service()
     schemas = [s.strip() for s in args.schemas.split(",")] if args.schemas else None
@@ -345,6 +391,36 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--basis", choices=["delivery", "billing"], default=None)
     p.add_argument("--period", default=None)
     p.set_defaults(func=cmd_answer)
+
+    p = sub.add_parser("trilogy", help="Ontology Trilogy: load Ontology Anything output or Meta Ontology Lean mappings")
+    tri = p.add_subparsers(dest="trilogy_action", required=True)
+    tp = tri.add_parser("ingest", help="load the JSON of 'ontology-anything -f auto_ontology_mcp' into the knowledge store")
+    tp.add_argument("file")
+    tp.set_defaults(func=cmd_trilogy)
+    tp = tri.add_parser("apply-lean", help="apply Term relations and joins proved in Meta Ontology Lean")
+    tp.add_argument("file")
+    tp.add_argument("--datasource", default="knowledge")
+    tp.set_defaults(func=cmd_trilogy)
+
+    p = sub.add_parser("impact", help="find golden queries, reports and facts a change affects (and re-run only those)")
+    p.add_argument("--table", action="append", help="changed table (repeatable)")
+    p.add_argument("--column", action="append", help="changed column as table.column (repeatable)")
+    p.add_argument("--term", action="append", help="changed Term or metric (repeatable)")
+    p.add_argument("--source-id", type=int, default=None, help="source id of a revised document")
+    p.add_argument("--datasource", default=None)
+    p.add_argument("--revalidate", action="store_true", help="re-run only the impacted golden queries and reports")
+    p.set_defaults(func=cmd_impact)
+
+    p = sub.add_parser("audit-rules", help="list knowledge records that break their entity's rules")
+    p.add_argument("--entity", default=None)
+    p.set_defaults(func=cmd_audit_rules)
+
+    p = sub.add_parser("verify-authority", help="record a reviewer's verified authority for a knowledge source")
+    p.add_argument("source_id", type=int)
+    p.add_argument("authority", help="official, primary, secondary, unverified, or a rank")
+    p.add_argument("--by", required=True, help="reviewer name")
+    p.add_argument("--note", default=None)
+    p.set_defaults(func=cmd_verify_authority)
 
     p = sub.add_parser("add", help="register a datasource and scan it")
     p.add_argument("name")

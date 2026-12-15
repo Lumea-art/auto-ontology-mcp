@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,8 @@ from .store import new_id, now
 
 if TYPE_CHECKING:  # pragma: no cover
     from .service import OntologyService
+
+logger = logging.getLogger(__name__)
 
 
 def _content_hash(source: dict[str, Any], passages: list[dict[str, Any]]) -> str:
@@ -309,6 +312,36 @@ def revalidate_impacted(svc: "OntologyService", impact: dict[str, Any]) -> dict[
         "reports": report_results,
         "skipped_unrelated": {"golden_queries": skipped_golden, "reports": skipped_reports},
     }
+
+
+def require_change_target(
+    tables: list[str] | None, columns: list[str] | None, terms: list[str] | None, source_id: int | None
+) -> None:
+    """Refuse an impact question that names nothing, which would otherwise report an empty impact."""
+    if not (tables or columns or terms or source_id is not None):
+        raise OntologyError(
+            "Name what changed: tables, columns ('table.column'), terms, or the source_id of a revised document."
+        )
+
+
+def revalidate_change(
+    svc: "OntologyService",
+    *,
+    datasource: str | None = None,
+    tables: list[str] | None = None,
+    columns: list[str] | None = None,
+    terms: list[str] | None = None,
+    source_id: int | None = None,
+) -> dict[str, Any]:
+    """analyze_impact for one change, then revalidate only what it found."""
+    require_change_target(tables, columns, terms, source_id)
+    impact = analyze_impact(svc, datasource=datasource, tables=tables, columns=columns, terms=terms, source_id=source_id)
+    result = revalidate_impacted(svc, impact)
+    logger.info(
+        "impact: revalidated %d golden, %d example, %d report(s); all_passed=%s",
+        len(result["golden_queries"]), len(result["example_queries"]), len(result["reports"]), result["all_passed"],
+    )
+    return {"impact_totals": impact["totals"], **result}
 
 
 def ingest_document_revision(

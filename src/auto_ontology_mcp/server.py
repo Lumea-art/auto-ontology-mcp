@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import re
 import sqlite3
 from typing import Annotated, Any, Callable, Literal
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import __version__, guidance
+from . import __version__, guidance, impact, trilogy
 from .config import Settings
 from .service import KNOWN_ENTITIES_LIMIT, OntologyError, OntologyService
 
@@ -49,6 +50,11 @@ DatasourceArg = Annotated[
     str | None,
     Field(description="Datasource name. Optional when only one datasource is registered."),
 ]
+
+ImpactTables = Annotated[list[str] | None, Field(description="Changed tables, e.g. ['orders'].")]
+ImpactColumns = Annotated[list[str] | None, Field(description="Changed columns as 'table.column'.")]
+ImpactTerms = Annotated[list[str] | None, Field(description="Changed Terms or metrics by name, e.g. ['Order', 'Net Revenue'].")]
+ImpactSource = Annotated[int | None, Field(ge=1, description="source_id of a revised document (from ingest_ontology_anything or get_source).")]
 
 
 class ColumnAssignment(BaseModel):
@@ -220,24 +226,31 @@ TOOL_GROUPS: dict[str, str] = {
     ),
     **dict.fromkeys(
         ["define_entity", "add_records", "edit_records", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "search_text", "get_source",
-         "list_terms", "recent_changes", "export_wiki"],
+         "list_terms", "recent_changes", "export_wiki", "audit_rules", "verify_source_authority"],
         "knowledge",
     ),
-    **dict.fromkeys(["export_ontology", "import_ontology"], "share"),
-    **dict.fromkeys(["save_golden_query", "stage_changes"], "model"),
+    **dict.fromkeys(["export_ontology", "import_ontology", "ingest_ontology_anything", "apply_lean_mappings"], "share"),
+    **dict.fromkeys(
+        ["save_golden_query", "stage_changes", "analyze_impact", "list_change_events", "register_report", "revalidate_impacted"],
+        "model",
+    ),
 }
+
+# Read-only tools outside the 'answer' group that the readonly and analyst presets add.
+_REVIEW_TOOLS = frozenset({
+    "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
+    "analyze_impact", "list_change_events", "audit_rules",
+})
 
 # Purpose-built tool presets (AUTO_ONTOLOGY_TOOL_PRESET): 'readonly' excludes save_example_query and all writes.
 TOOL_PRESETS: dict[str, frozenset[str]] = {
     "readonly": frozenset({
         "check_readiness", "search_ontology", "get_term", "describe_table", "find_join_path",
         "check_answerable", "get_query_context", "lookup_values", "validate_sql", "run_sql",
-        "search", "fetch", "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
-    }),
+        "search", "fetch",
+    }) | _REVIEW_TOOLS,
     "answer": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer"),
-    "analyst": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer") | frozenset({
-        "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
-    }),
+    "analyst": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer") | _REVIEW_TOOLS,
     "modeler": frozenset(name for name, grp in TOOL_GROUPS.items() if grp in ("answer", "model")),
     "knowledge": frozenset(name for name, grp in TOOL_GROUPS.items() if grp in ("answer", "knowledge")),
     "admin": frozenset(TOOL_GROUPS.keys()),
@@ -809,6 +822,92 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         if action == "finish":
             return st.finish(max_disputed_increase, policy=policy, owner=owner)
         return st.status()
+
+    # ------------------------------------------------ change impact (model)
+
+    @tool(READ, title="Find what a change affects")
+    def analyze_impact(
+        tables: ImpactTables = None,
+        columns: ImpactColumns = None,
+        terms: ImpactTerms = None,
+        source_id: ImpactSource = None,
+        datasource: DatasourceArg = None,
+    ) -> dict[str, Any]:
+        """List the facts, example queries, golden queries and registered reports a change touches. Call after a document revision, schema change or metric edit, before revalidate_impacted; name at least one of tables, columns, terms or source_id. Returns the impacted items and totals, including how many are registered in all."""
+        impact.require_change_target(tables, columns, terms, source_id)
+        return impact.analyze_impact(svc, datasource=datasource, tables=tables, columns=columns, terms=terms, source_id=source_id)
+
+    @tool(WRITE_DB, title="Re-run only what a change affects")
+    def revalidate_impacted(
+        tables: ImpactTables = None,
+        columns: ImpactColumns = None,
+        terms: ImpactTerms = None,
+        source_id: ImpactSource = None,
+        datasource: DatasourceArg = None,
+    ) -> dict[str, Any]:
+        """Run analyze_impact for the same change, then re-run only the impacted golden queries and reports and re-validate the impacted example queries; unrelated ones are skipped and counted. Use after a document revision or schema change instead of re-running everything. Records each report's last status. Returns all_passed and per-item results."""
+        return impact.revalidate_change(svc, datasource=datasource, tables=tables, columns=columns, terms=terms, source_id=source_id)
+
+    @tool(WRITE_DB, title="Register a report for impact tracking")
+    def register_report(
+        name: Annotated[str, Field(description="Unique report name, e.g. 'Monthly Orders Report'; the same name updates it.")],
+        sql: Annotated[str, Field(description="Read-only SELECT the report runs.")],
+        question: Annotated[str | None, Field(description="Question the report answers.")] = None,
+        terms: Annotated[list[str] | None, Field(description="Terms or metrics the report relies on, so a change to them flags it.")] = None,
+        policy: Annotated[Literal["explore", "verify", "report"], Field(description="Execution policy used when it is revalidated.")] = "report",
+        datasource: DatasourceArg = None,
+    ) -> dict[str, Any]:
+        """Register or update a named report so analyze_impact can find it and revalidate_impacted can re-run it after a change. Use for recurring reports people rely on; use save_golden_query for row-count assertions and save_example_query for answered questions. The SQL is checked to be read-only."""
+        return impact.register_report(svc, name, sql, datasource=datasource, question=question, terms=terms, policy=policy)
+
+    @tool(READ, title="List detected changes")
+    def list_change_events(
+        kind: Annotated[
+            Literal["document_revision", "schema_change", "metric_change"] | None,
+            Field(description="Only this kind of change (default: all)."),
+        ] = None,
+        limit: Annotated[int, Field(ge=1, le=500, description="Maximum events, newest first (1-500).")] = 50,
+    ) -> dict[str, Any]:
+        """List detected document revisions, schema changes and metric edits, newest first, each with its diff and the impact found at the time. Use to answer 'what changed and what did it affect'; use recent_changes for the full write log."""
+        return {"events": impact.list_change_events(svc, kind=kind, limit=limit)}
+
+    # ------------------------------------------- rules and authority (knowledge)
+    @tool(READ, title="Audit ontology rules against records")
+    def audit_rules(
+        entity: Annotated[str | None, Field(description="Only this knowledge entity (default: all).")] = None,
+    ) -> dict[str, Any]:
+        """Validate knowledge records against their entities' rules (required, enum, pattern): lists enforced rules, rules only stored, and each violating row. Use after add_records or ingest_ontology_anything, and before trusting a report on that entity."""
+        try:
+            return svc.knowledge.audit_rules(entity)
+        except re.error as exc:
+            logger.warning("audit_rules: bad pattern: %s", exc)
+            raise ToolError(f"audit_rules could not read a pattern rule ({exc}). Fix that entity's pattern with define_entity.") from exc
+
+    @tool(WRITE, title="Verify a source's authority (admin)")
+    def verify_source_authority(
+        source_id: Annotated[int, Field(ge=1, description="Source id from get_source or ingest_ontology_anything.")],
+        authority: Annotated[str, Field(description="Authority the reviewer confirms: official, primary, secondary, unverified, or a rank.")],
+        verified_by: Annotated[str, Field(description="Reviewer name recorded with the verification.")],
+        note: Annotated[str | None, Field(description="Why this grade was given.")] = None,
+    ) -> dict[str, Any]:
+        """Store a reviewer's verified authority for a source, kept apart from the grade the ingestor claimed; resolve_conflict then trusts the verified grade. For an admin who did not ingest the source; find the id with get_source. Returns both grades and authority_mismatch when the claim was higher."""
+        return svc.knowledge.verify_source_authority(source_id, authority, verified_by, note)
+
+    # ------------------------------------------------ Ontology Trilogy (share)
+    @tool(WRITE_DESTRUCTIVE, title="Ingest Ontology Anything output")
+    def ingest_ontology_anything(
+        payload: Annotated[str, Field(description="JSON printed by 'ontology-anything -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.")],
+    ) -> dict[str, Any]:
+        """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Returns what was stored, held facts and the rule audit."""
+        return trilogy.ingest_ontology_anything(svc, trilogy.parse_payload(payload, "ontology_anything"))
+
+    @tool(WRITE_DB, title="Apply Meta Ontology Lean mappings")
+    def apply_lean_mappings(
+        mappings: Annotated[str, Field(description="JSON of checked mappings from Meta Ontology Lean: term_relations [{name, relation, target}] and relationships [{source, target}] as 'table.column'.")],
+        datasource: Annotated[str, Field(description="Datasource the joins belong to.")] = "knowledge",
+    ) -> dict[str, Any]:
+        """Save Term relations and joins proved in Meta Ontology Lean. Run ingest_ontology_anything or scan_datasource for the tables first. Returns mapping_verification (proved in Lean) apart from data_verification (live containment of each join), since a proved mapping can still meet dirty rows."""
+        return trilogy.apply_meta_ontology_lean(svc, trilogy.parse_payload(mappings, "lean"), datasource=datasource)
 
     # ------------------------------------------- ChatGPT connectors / research
     @tool(READ, title="Search ontology documents for connectors")

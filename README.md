@@ -623,17 +623,21 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 | Explore | `search_ontology`, `get_term`, `describe_table`, `lookup_values` |
 | Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `save_example_query` |
 | Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
-| Share | `export_ontology`, `import_ontology` |
+| Facts and sources | `list_conflicts`, `resolve_conflict`, `audit_rules`, `verify_source_authority` (admin only) |
+| Share and Ontology Trilogy | `export_ontology`, `import_ontology`, `ingest_ontology_anything`, `apply_lean_mappings` |
 | Stage and roll back | `save_golden_query`, `stage_changes` |
+| Change impact | `analyze_impact`, `revalidate_impacted`, `register_report`, `list_change_events` |
 | ChatGPT connectors | `search`, `fetch` |
 
 **Let an agent write on its own, and undo a bad batch.** Register a few golden queries (a read-only SQL question with the row count it must return), then wrap the batch in `stage_changes`: `begin` snapshots the ontology and knowledge stores, the agent writes mappings, records and schema with the usual tools, and `finish` runs every golden query. It commits when they all hold and the number of disputed facts has not jumped, and otherwise restores the snapshot exactly. `verify`, `commit` and `rollback` are there for doing the steps one at a time.
+
+**Re-check only what a change touched.** After a document is revised, a column is added or a metric is redefined, `analyze_impact` names the golden queries, reports and example queries that depend on it, and `revalidate_impacted` with the same arguments re-runs just those. `ingest_ontology_anything` takes Ontology Anything's output as is, deduplicates a document sent twice and returns the `source_id` of a revised one for that check.
 
 Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Resource: `ontology://guide`. The server also sends its workflow as MCP instructions at handshake, so the model knows to check answerability and validate before it runs anything.
 
 Read tools carry `readOnlyHint`, and tools that can delete carry `destructiveHint`, so clients can skip or require confirmation accordingly.
 
-A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 13 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions the client sends with every request from about 52,000 characters to about 12,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
+A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 13 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions (the `tools/list` JSON) the client sends with every request from about 103,000 characters for all 47 tools to about 18,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
 
 ## How it works
 
@@ -740,6 +744,11 @@ auto-ontology-mcp export-wiki -o ~/vault/ontology   Obsidian vault of the knowle
 auto-ontology-mcp import NAME ontology.yaml
 auto-ontology-mcp remove NAME
 auto-ontology-mcp config               print client configuration snippets
+auto-ontology-mcp trilogy ingest oa.json          load 'ontology-anything -f auto_ontology_mcp' output
+auto-ontology-mcp trilogy apply-lean lean.json    apply mappings proved in Meta Ontology Lean
+auto-ontology-mcp impact --table orders --revalidate   re-run only the golden queries and reports a change touches
+auto-ontology-mcp audit-rules --entity Person     records that break an entity's rules
+auto-ontology-mcp verify-authority 3 official --by NAME   a reviewer's grade for source 3
 ```
 </details>
 
@@ -780,7 +789,7 @@ AO_TEST_ORACLE_URL="oracle+oracledb://ao:pw@127.0.0.1:1521/?service_name=FREEPDB
 | `search.py`, `semantic.py`, `graph.py` | Lexical and optional hybrid semantic search (`fastembed` + `sqlite-vec`), join paths |
 | `guidance.py` | Rules handed to the model, adapted from Auto Ontology's prompts |
 | `backup.py`, `security.py`, `grounded.py`, `impact.py`, `trilogy.py` | Consistent backup/restore, RBAC & OS credential migration, bilingual grounded answers, change impact & selective revalidation, Ontology Trilogy adapter |
-| `server.py`, `http_auth.py`, `__main__.py` | MCP surface, HTTP token/user auth, CLI (`init`, `demo --compare`, `backup`, `restore`, `credentials`, `answer`) |
+| `server.py`, `http_auth.py`, `__main__.py` | MCP surface, HTTP token/user auth, CLI (`init`, `demo --compare`, `backup`, `restore`, `credentials`, `answer`, `trilogy`, `impact`, `audit-rules`, `verify-authority`) |
 
 ## Operations, Migration, Recovery, and Evaluation
 
