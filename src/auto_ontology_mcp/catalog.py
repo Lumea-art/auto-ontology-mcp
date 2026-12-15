@@ -923,8 +923,16 @@ class Scanner:
                         )
                         continue
                     # One foreign key over several columns is one join: its column pairs share a
-                    # name, so the join path emits all of them and a partial join can be spotted.
-                    constraint = f"{t['name']}({', '.join(map(str, constrained))})" if len(constrained) > 1 else None
+                    # name naming the whole key (schema, both tables, both column lists), so two keys
+                    # over the same columns pointing elsewhere stay two joins.
+                    constraint = None
+                    if len(constrained) > 1:
+                        source = f"{t['schema']}.{t['name']}" if t["schema"] else t["name"]
+                        parent = f"{target_schema}.{target}" if target_schema else target
+                        constraint = (
+                            f"{source}({', '.join(map(str, constrained))}) → "
+                            f"{parent}({', '.join(map(str, referred))})"
+                        )
                     for src, dst in zip(constrained, referred):
                         s = index.get((t["schema"], t["name"], src))
                         d = index.get((target_schema, target, dst))
@@ -938,12 +946,16 @@ class Scanner:
                             (s["id"], d["id"]),
                         ).fetchone()
                         if row:
-                            values: dict[str, Any] = {
-                                "origin": "declared", "status": "accepted", "confidence": 1.0, "updated_at": now(),
-                            }
-                            # A key that became single-column again must lose its old name.
-                            values["constraint_name"] = constraint
-                            self.store.update("relationship", row["id"], values, con)
+                            self.store.update(
+                                "relationship",
+                                row["id"],
+                                # A key that became single-column again must lose its old name.
+                                {
+                                    "origin": "declared", "status": "accepted", "confidence": 1.0,
+                                    "updated_at": now(), "constraint_name": constraint,
+                                },
+                                con,
+                            )
                         else:
                             self.store.insert(
                                 "relationship",

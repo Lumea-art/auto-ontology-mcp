@@ -166,7 +166,11 @@ class Validator:
             if a is None or b is None or {a["table_name"].casefold(), b["table_name"].casefold()} != pair:
                 continue
             name = rel.get("constraint_name")
-            rows = [r for r in self.rels if name and r.get("constraint_name") == name] or [rel]
+            rows = [
+                r for r in self.rels
+                if name and r.get("constraint_name") == name
+                and {r["source_table"].casefold(), r["target_table"].casefold()} == pair
+            ] or [rel]
             conditions = []
             for row in rows:
                 ra = columns.get(row["source_column_id"])
@@ -326,7 +330,10 @@ class Validator:
                 rel, a_is_source = found
                 if rel.get("constraint_name"):
                     composite.setdefault(rel["constraint_name"], set()).add(
-                        (rel["source_column"].casefold(), rel["target_column"].casefold())
+                        (
+                            rel["source_table"].casefold(), rel["source_column"].casefold(),
+                            rel["target_table"].casefold(), rel["target_column"].casefold(),
+                        )
                     )
                 src, tgt = (ca, cb) if a_is_source else (cb, ca)
                 if rel["status"] == "rejected":
@@ -382,7 +389,10 @@ class Validator:
             rows = [r for r in self.rels if r.get("constraint_name") == name]
             missing = [
                 r for r in rows
-                if (r["source_column"].casefold(), r["target_column"].casefold()) not in used
+                if (
+                    r["source_table"].casefold(), r["source_column"].casefold(),
+                    r["target_table"].casefold(), r["target_column"].casefold(),
+                ) not in used
             ]
             if len(rows) < 2 or not missing:
                 continue
