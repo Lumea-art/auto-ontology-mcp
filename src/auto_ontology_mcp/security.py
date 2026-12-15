@@ -55,9 +55,9 @@ READONLY_TOOLS = frozenset({
     "list_terms",
     "recent_changes",
     "list_conflicts",
-    "get_grounded_answer",
     "analyze_impact",
     "list_change_events",
+    "audit_rules",
 })
 
 ROLE_TOOLS: dict[str, frozenset[str]] = {
@@ -88,6 +88,9 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
         "import_ontology",
         "revalidate_impacted",
         "register_report",
+        "ingest_ontology_anything",
+        "apply_lean_mappings",
+        # verify_source_authority is admin-only: whoever ingests a source must not approve its authority.
     }),
     "admin": frozenset({"*"}),
 }

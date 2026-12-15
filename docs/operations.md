@@ -22,9 +22,9 @@ auto-ontology-mcp answer "2024년 매출과 프로모션 조건을 배송지 기
 
 ## Tool Presets (`AUTO_ONTOLOGY_TOOL_PRESET`)
 
-- `readonly`: Strictly read-only tools (excludes `save_example_query` and all write/staging/modeling tools).
+- `readonly`: Strictly read-only tools (excludes `save_example_query` and all write/staging/modeling tools); includes `analyze_impact`, `list_change_events` and `audit_rules`.
 - `answer`: Default question-answering group.
-- `analyst`: `answer` + read-only knowledge tools (`search_text`, `get_source`, `list_terms`, `recent_changes`, `list_conflicts`).
+- `analyst`: `answer` + read-only review tools (`search_text`, `get_source`, `list_terms`, `recent_changes`, `list_conflicts`, `analyze_impact`, `list_change_events`, `audit_rules`).
 - `modeler`: `answer` + `model` tools.
 - `knowledge`: `answer` + `knowledge` tools.
 - `admin` / `all`: Full toolset.
@@ -43,6 +43,8 @@ Configure a JSON or YAML access policy file mapping users to roles (`viewer`, `a
 }
 ```
 
+Role tool sets (`security.ROLE_TOOLS`): `viewer` gets the read-only tools, `analyst` adds `save_example_query`, `modeler` adds the modeling, knowledge-write, trilogy (`ingest_ontology_anything`, `apply_lean_mappings`) and impact-write (`register_report`, `revalidate_impacted`) tools, and `admin` gets everything. `verify_source_authority` is admin only, so whoever ingests a source cannot approve its authority. `tests/test_tool_registry.py` fails when a role, preset or group names a tool the server does not register.
+
 ## PII Result Protection (`AUTO_ONTOLOGY_PII_RESULT_MODE`)
 
 - `allow` (default for backwards compatibility): returns query rows as selected while masking PII in logs and probes.
@@ -53,10 +55,36 @@ Configure a JSON or YAML access policy file mapping users to roles (`viewer`, `a
 ## Source Authority & Ontology Rules
 
 - Ingestor-submitted `authority` is stored as `claimed_authority`.
-- Admins verify source authority separately via `Knowledge.verify_source_authority(source_id, verified_authority, verified_by)`. Conflict resolution prioritizes `verified_authority` and flags `authority_mismatch` when a low-trust source claims a higher grade.
-- `Knowledge.audit_rules()` and `import_ontology()` classify rules into `enforced_rules` (`required`, `enum`, `pattern`), `stored_only_rules` (`subclass_of`, `disjoint_with`, `cardinality`, `unit`, `iri`, `same_as`), and `violating_rows`.
+- An admin verifies it separately; conflict resolution then uses `verified_authority` and flags `authority_mismatch` when a source claimed a higher grade:
+
+  ```bash
+  auto-ontology-mcp verify-authority 3 secondary --by "Data Steward" --note "blog repost of the filing"
+  ```
+
+  MCP: `verify_source_authority(source_id=3, authority="secondary", verified_by="Data Steward")`.
+- `audit_rules` classifies rules into `enforced_rules` (`required`, `enum`, `pattern`), `stored_only_rules` (`subclass_of`, `disjoint_with`, `cardinality`, `unit`, `iri`, `same_as`), and lists `violating_rows`. Patterns use Ontology Anything's Rust regex syntax: Unicode classes such as `\p{Lu}` and `\P{N}` are checked, the older `{"params": {"pattern": ...}}` form is read too, and a pattern Python cannot express (such as the script class `\p{Han}`) is skipped and listed in `stored_only_rules` with `reason: pattern_not_supported`, as Ontology Anything skips patterns it cannot compile:
+
+  ```bash
+  auto-ontology-mcp audit-rules --entity Person
+  ```
 
 ## Change Detection & Selective Revalidation
 
-- `ingest_document_revision()` deduplicates identical re-ingestions via SHA-256 content hash, replaces passages in place on revision, logs a `change_event`, and traces impacted facts, queries, and reports.
-- `scan_and_detect_schema_changes()` and `update_metric_and_track_impact()` record schema and metric diffs and let `revalidate_impacted()` selectively re-run only impacted golden queries, example queries, and registered reports.
+- Re-ingesting an identical document is deduplicated by SHA-256 content hash; a revision replaces its passages in place, logs a `change_event`, and returns its `source_id`.
+- `analyze_impact` names the facts, example queries, golden queries and registered reports a change touches; `revalidate_impacted` takes the same arguments and re-runs only those, counting the unrelated ones it skipped. `register_report` adds a recurring report to that tracking; `list_change_events` shows document, schema and metric changes.
+
+```bash
+auto-ontology-mcp impact --source-id 3 --table orders               # what the change touches
+auto-ontology-mcp impact --source-id 3 --table orders --revalidate  # re-run only those
+auto-ontology-mcp impact --term "Net Revenue" --datasource sales
+```
+
+## Ontology Trilogy
+
+```bash
+ontology-anything extract minutes.pdf -f auto_ontology_mcp -o minutes.json
+auto-ontology-mcp trilogy ingest minutes.json            # MCP: ingest_ontology_anything(payload=<file text>)
+auto-ontology-mcp trilogy apply-lean lean_mappings.json  # MCP: apply_lean_mappings(mappings=<file text>)
+```
+
+Malformed JSON, an empty payload, or an entity, passage or join missing a required key is refused with a message naming what to fix; nothing is written. See [docs/trilogy/README.md](trilogy/README.md) for the payload shapes.

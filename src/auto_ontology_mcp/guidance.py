@@ -40,7 +40,10 @@ save_table_terms until no tables remain → list_relationships / set_relationshi
 proposed joins → suggest_sql_attributes / save_sql_attribute → certify what a person approved \
 with update_term(status="certified"). After a schema change, scan_datasource again: Terms and \
 reviewed joins are kept, and get_modeling_worklist returns new tables and modeled tables that \
-gained columns (send their current_terms back with the new columns placed).
+gained columns (send their current_terms back with the new columns placed). \
+After a document revision, schema change or metric edit: analyze_impact names the golden \
+queries, reports and example queries it touches, then revalidate_impacted with the same \
+arguments re-runs only those. register_report adds a recurring report to that tracking.
 
 """
 _KNOWLEDGE = """\
@@ -65,7 +68,15 @@ terms_fts and sources_fts (MATCH '"word"*', ORDER BY bm25(...)), so one query ca
 search with relations and records. Cite sources (get_source, or join _source_id = sources.id) and \
 give the [[link]] to the original. When an answer is worth keeping, file it back: append it to a \
 concept's body or save_example_query. export_wiki writes the store as Obsidian pages next to the \
-originals.
+originals. audit_rules lists records that break an entity's rules; verify_source_authority is \
+for an admin reviewer, not for whoever ingested the source.
+
+"""
+_SHARE = """\
+Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything -f \
+auto_ontology_mcp' as is (a same document is deduplicated, a revised one returns its source_id \
+for revalidate_impacted); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
+and reports mapping and live-data verification apart.
 
 """
 _SEARCH_LEXICAL = """\
@@ -96,6 +107,8 @@ def server_instructions(
         parts.append(_BUILDING)
     if "knowledge" in on:
         parts.append(_KNOWLEDGE)
+    if "share" in on:
+        parts.append(_SHARE)
     parts.append(_SEARCH_HYBRID if semantic else _SEARCH_LEXICAL)
     return "".join(parts)
 
