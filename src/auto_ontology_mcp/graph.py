@@ -65,9 +65,10 @@ class JoinGraph:
                 groups.setdefault(member["name"], []).append((member.get("position") or 0, r))
         for entries in groups.values():
             entries.sort(key=lambda item: item[0])
-            rel = dict(key_holder(entries))
+            holder = key_holder(entries)
+            rel = dict(holder)
             rel["pairs"] = [(row["source_column"], row["target_column"]) for _, row in entries]
-            rel["is_default"] = any(row.get("is_default") for _, row in entries)
+            rel["is_default"] = bool(holder.get("is_default"))
             s, t = rel["source_table_id"], rel["target_table_id"]
             if s == t:
                 continue  # self references are not join hops between tables

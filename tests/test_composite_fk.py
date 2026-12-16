@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import sqlite3
 
+import pytest
+
 from auto_ontology_mcp.service import OntologyService
 
 DDL = """
@@ -231,3 +233,39 @@ def test_a_half_join_pinned_to_the_same_literal_is_complete(settings, tmp_path):
     sql = ("SELECT * FROM orders o JOIN users u ON o.buyer_id = u.id "
            "WHERE o.tenant_id = 1 AND u.tenant_id = 1")
     assert [w for w in svc.validate_sql(sql)["warnings"] if "composite" in w] == []
+
+ACCOUNT_DDL = TENANT_DDL.replace("tenant_id", "account_id")
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "WHERE o.tenant_id = 1 OR u.tenant_id = 1",
+        "WHERE (o.tenant_id = 1 AND u.tenant_id = 1) OR o.order_id = 2",
+        "WHERE o.tenant_id = 1 AND u.id IN (SELECT id FROM users WHERE tenant_id = 1)",
+    ],
+)
+def test_a_pin_only_counts_as_a_top_level_and_condition(settings, tmp_path, where):
+    svc = _service(settings, tmp_path, "unpinned", TENANT_DDL)
+
+    sql = "SELECT * FROM orders o JOIN users u ON o.buyer_id = u.id " + where
+    warnings = [w for w in svc.validate_sql(sql)["warnings"] if "composite" in w]
+    assert warnings and "orders.tenant_id = users.tenant_id" in warnings[0]
+
+
+def test_the_default_is_a_keys_holder_even_when_a_shared_column_sorts_first(settings, tmp_path):
+    svc = _service(settings, tmp_path, "account", ACCOUNT_DDL)
+
+    group = next(
+        g for g in svc.list_relationships(status="accepted")["multi_role_joins"]
+        if g["from"] == "orders" and g["to"] == "users"
+    )
+    entries = group["relationships"]
+    defaults = [line for line in entries if "DEFAULT" in line]
+    assert len(defaults) == 1
+    assert "account_id, buyer_id" in defaults[0] or "account_id, seller_id" in defaults[0]
+
+    hop = svc.find_join_path("orders", "users")["hops"][0]
+    key = defaults[0].split(" (role")[0]
+    columns = ", ".join(pair.split(" = ")[0].split(".")[1] for pair in hop["on"].split(" AND "))
+    assert columns == key

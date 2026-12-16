@@ -1028,7 +1028,7 @@ class OntologyService:
                 columns = ", ".join(r["source_column"] for _, r in rows)
                 first = key_holder(rows)
                 role = first.get("role") or "default"
-                default = ", DEFAULT" if any(r.get("is_default") for _, r in rows) else ""
+                default = ", DEFAULT" if first.get("is_default") else ""
                 entries.append(f"{columns} (role: {role}{default}) [{first['id']}]")
             roles.append({"from": s, "to": t, "relationships": entries})
         return {

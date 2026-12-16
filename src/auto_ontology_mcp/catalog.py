@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable
 import sqlalchemy as sa
 
 from . import inference
+from .graph import key_holder
 from .config import split_patterns
 from .datasources import (
     WITHHELD_ERROR,
@@ -1544,17 +1545,34 @@ class Scanner:
                 if r["status"] == "accepted":
                     groups[inference.join_pair(r)].append(r)
             for group in groups.values():
-                if len(group) == 1:
-                    if not (group[0].get("evidence") or {}).get("reviewed"):
-                        con.execute("UPDATE relationship SET is_default = 1 WHERE id = ?", (group[0]["id"],))
+                # A declared key is one join: choose the default among the keys' holder rows, so a
+                # shared column (tenant_id in every key) is never picked as the default by mistake.
+                units: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+                for r in group:
+                    members = r.get("constraints") or []
+                    if not members:
+                        units[f"rel:{r['id']}"].append((0, r))
+                    for member in members:
+                        units[member["name"]].append((member.get("position") or 0, r))
+                holders = []
+                for entries in units.values():
+                    entries.sort(key=lambda item: item[0])
+                    holders.append(key_holder(entries))
+                if len(holders) == 1:
+                    if not (holders[0].get("evidence") or {}).get("reviewed"):
+                        for r in group:
+                            con.execute(
+                                "UPDATE relationship SET is_default = ? WHERE id = ?",
+                                (1 if r["id"] == holders[0]["id"] else 0, r["id"]),
+                            )
                     continue
                 if any((r.get("evidence") or {}).get("default_reviewed") for r in group):
                     continue
-                chosen = inference.default_join_choice(group)
+                chosen = inference.default_join_choice(holders)
                 logger.info(
                     "join default for %s: %s",
                     " <-> ".join(sorted({group[0]["source_table"], group[0]["target_table"]})),
-                    next(f"{r['source_table']}.{r['source_column']} ({r.get('origin')})" for r in group if r["id"] == chosen),
+                    next(f"{r['source_table']}.{r['source_column']} ({r.get('origin')})" for r in holders if r["id"] == chosen),
                 )
                 for r in group:
                     con.execute("UPDATE relationship SET is_default = ? WHERE id = ?", (1 if r["id"] == chosen else 0, r["id"]))

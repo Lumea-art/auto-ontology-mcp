@@ -21,7 +21,9 @@ from sqlglot import exp
 
 from . import pitfalls, structure
 from .naming import compact
-from .sqlcheck import Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources
+from .sqlcheck import (
+    Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources, pinned_literal_scopes,
+)
 
 CLOSE_MATCH_CUTOFF = 0.6
 LOW_CARD_THRESHOLD = 200
@@ -394,29 +396,34 @@ class Validator:
                 fanned.add(((ca.get("schema_name") or "", ca["table_name"]), (cb.get("schema_name") or "", cb["table_name"])))
             elif cb.get("is_unique") and not ca.get("is_unique"):
                 fanned.add(((cb.get("schema_name") or "", cb["table_name"]), (ca.get("schema_name") or "", ca["table_name"])))
-        # Columns fixed to the same literal on both sides of a relationship join those rows too:
-        # multi-tenant queries often pin tenant_id in WHERE instead of ON.
-        literals: dict[tuple[str, str, str], Any] = {}
-        for entry in [*analysis.string_filters, *analysis.numeric_filters]:
-            values = entry.get("values") or []
-            if entry.get("op") != "EQ" or len(values) != 1 or isinstance(values[0], bool):
-                continue
-            column = entry["column"]
-            literals[(column.schema.casefold(), column.table.casefold(), column.column.casefold())] = values[0]
+        # Columns one SELECT's top-level AND conjuncts fix to the same literal join those rows too
+        # (tenant_id = 1 in WHERE, common in multi-tenant queries). Conditions under OR or NOT, in
+        # another scope, or on a function of the column do not count.
+        scopes = [
+            {
+                (column.schema.casefold(), column.table.casefold(), column.column.casefold()): value
+                for column, value in pinned.items()
+            }
+            for pinned in pinned_literal_scopes(analysis.tree)
+        ]
         effective = set(used_pairs)
-        for row in self.rels:
-            if row["status"] != "accepted":
-                continue
-            source_column = (
-                (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
-                row["source_column"].casefold(),
-            )
-            target_column = (
-                (row.get("target_schema") or "").casefold(), row["target_table"].casefold(),
-                row["target_column"].casefold(),
-            )
-            if source_column in literals and target_column in literals and literals[source_column] == literals[target_column]:
-                effective.add(pair_key(row))
+        if scopes:
+            for row in self.rels:
+                if row["status"] != "accepted":
+                    continue
+                source_column = (
+                    (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
+                    row["source_column"].casefold(),
+                )
+                target_column = (
+                    (row.get("target_schema") or "").casefold(), row["target_table"].casefold(),
+                    row["target_column"].casefold(),
+                )
+                for pinned in scopes:
+                    if (source_column in pinned and target_column in pinned
+                            and pinned[source_column] == pinned[target_column]):
+                        effective.add(pair_key(row))
+                        break
         if effective:
             # Every declared key, with its pairs in the key's order. A pair shared by two keys
             # (tenant_id in a multi-tenant schema) is in both, and each key is judged on its own.
