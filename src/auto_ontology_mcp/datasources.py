@@ -35,6 +35,8 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine, make_url
 
+from . import files
+
 # SQLAlchemy dialect name → sqlglot dialect name.
 _SQLGLOT_DIALECTS = {
     "postgresql": "postgres",
@@ -96,6 +98,8 @@ def mask_url(url: str) -> str:
     Query keys that carry credentials (``password``, ``token``, ``private_key_passphrase`` ...) show
     ``***``, as does ``PWD=`` inside a nested connection string such as ``odbc_connect``.
     """
+    if files.is_file_url(url):
+        return files.display(url)
     try:
         parsed = make_url(url)
         query = {
@@ -324,10 +328,12 @@ def _cap(value: Any) -> Any:
 class Connections:
     """Caches one read-only engine per datasource."""
 
-    def __init__(self, timeout_s: int, oracle_client_lib: str | None = None, url_resolver: Any = None) -> None:
+    def __init__(self, timeout_s: int, oracle_client_lib: str | None = None, url_resolver: Any = None,
+                 copies: files.FileCopies | None = None) -> None:
         self.timeout_s = timeout_s
         self.oracle_client_lib = oracle_client_lib
         self.url_resolver = url_resolver
+        self.copies = copies
         self._engines: dict[str, Engine] = {}
         self._lock = threading.Lock()
 
@@ -338,6 +344,8 @@ class Connections:
             if engine is None:
                 raw_url = datasource["url"]
                 resolved_url = self.url_resolver(raw_url) if self.url_resolver else raw_url
+                if self.copies and files.is_file_url(resolved_url):
+                    resolved_url = self.copies.engine_url(key)
                 engine = _readonly_engine(resolved_url, self.timeout_s, self.oracle_client_lib)
                 self._engines[key] = engine
             return engine

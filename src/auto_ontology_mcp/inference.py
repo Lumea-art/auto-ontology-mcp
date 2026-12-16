@@ -14,7 +14,7 @@ import difflib
 import logging
 import re
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Callable, Iterable, Sequence
@@ -101,6 +101,21 @@ _MIN_TWIN_JACCARD = 0.8
 _MIN_EDGE_TWIN_JACCARD = 0.5
 _MIN_PAIR_EVIDENCE = 3
 _HISTORY_TOKENS = frozenset({"HIST", "HISTORY"})
+# Columns any code table has, whatever it lists. CUSTOMER_TYPE and PRODUCT_TYPE, both (id, code, name),
+# are two lookups of one design, not two copies of one table, so a pair that shares only these does
+# not show a migration.
+_GENERIC_COLUMNS = frozenset(
+    """ID KEY UUID CODE NAME LABEL TITLE VALUE DESCRIPTION DESC DESCR NOTE NOTES COMMENT COMMENTS ABBREVIATION
+    SHORT_NAME LONG_NAME DISPLAY_NAME SORT SORT_ORDER DISPLAY_ORDER ORDINAL POSITION SEQ STATUS STATE TYPE
+    ACTIVE IS_ACTIVE ENABLED IS_ENABLED IS_DEFAULT DELETED IS_DELETED VALID_FROM VALID_TO
+    CREATED CREATED_AT CREATED_ON CREATED_BY CREATED_DATE CREATE_DATE UPDATED UPDATED_AT UPDATED_ON UPDATED_BY
+    UPDATED_DATE UPDATE_DATE MODIFIED_AT MODIFIED_BY DELETED_AT VERSION""".split()
+)
+# Prefixes that say "another copy" by themselves. Between two of them, same columns are evidence enough;
+# between two business words (CUSTOMER_, PRODUCT_) the tables have to show what they hold.
+_COPY_PREFIX = re.compile(
+    r"V?\d+|OLD|NEW|LEGACY|PREV|PREVIOUS|CURRENT|STG|STAGING|RAW|DEV|QA|UAT|PRD|PROD|BAK|BKP|BACKUP|TMP|TEMP|ARCHIVE|MIG|COPY"
+)
 
 _FamilyEdgeSignature = frozenset[tuple[str, str]]
 
@@ -184,6 +199,12 @@ class TableFamilies:
             return False
         return t_base in self._bases_by_family.get((s_fam.schema_name, s_fam.prefix), set())
 
+    def names_family_of(self, column: str, target_table_id: str) -> bool:
+        """Whether *column* spells out the prefix of the target's family: ``product_type_id`` in
+        ``CUSTOMER_ORDERS`` means ``PRODUCT_TYPE``, whatever table of its own family looks the same."""
+        fam = self.family_of(target_table_id)
+        return fam is not None and fam.prefix in _family_tokens(column)
+
     def twins_of(self, table_id: str) -> list[tuple[str, str, str]]:
         """Other families' copies of *table_id*: ``[(prefix, other_table_id, other_table_name), ...]``."""
         hit = self._by_table.get(table_id)
@@ -220,6 +241,24 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(a | b) if a | b else 0.0
 
 
+def _telling_twins(twins: list[str], p_tables: dict[str, _FamilyTable], q_tables: dict[str, _FamilyTable]) -> set[str]:
+    """The twins that share a column saying what they hold.
+
+    Not such a column: the key, code, name and audit columns of any lookup table, and one that more
+    than half of the twins have (``parent_id``, ``use_yn``, ``color``), which is the house style of a
+    set of lookup tables rather than the content of one.
+    """
+    if twins and all(_COPY_PREFIX.fullmatch(tables[twins[0]].prefix) for tables in (p_tables, q_tables)):
+        return set(twins)
+    shared = {
+        base: {_strip_family_prefix(c, base) for c in p_tables[base].columns & q_tables[base].columns} - _GENERIC_COLUMNS
+        for base in twins
+    }
+    spread = Counter(c for columns in shared.values() for c in columns)
+    house_style = {c for c, n in spread.items() if len(twins) > 2 and n * 2 > len(twins)}
+    return {base for base, columns in shared.items() if columns - house_style}
+
+
 def _confirm_family_pair(
     p_tables: dict[str, _FamilyTable],
     q_tables: dict[str, _FamilyTable],
@@ -235,8 +274,14 @@ def _confirm_family_pair(
         if _jaccard(a.columns, b.columns) >= bar:
             twins.append(base)
     twin_set = set(twins)
-    mirrored = sum(1 for sig in shared_signatures if all(base in twin_set for base, _ in sig))
-    if len(twins) + mirrored < _MIN_PAIR_EVIDENCE:
+    telling = _telling_twins(twins, p_tables, q_tables)
+    mirrored = sum(
+        1 for sig in shared_signatures
+        if all(base in twin_set for base, _ in sig) and any(base in telling for base, _ in sig)
+    )
+    if len(telling) + mirrored < _MIN_PAIR_EVIDENCE:
+        if len(twins) + mirrored >= _MIN_PAIR_EVIDENCE:
+            logger.info("table families: %d same-named table pair(s) share only lookup columns, not a family", len(twins))
         return None, 0
     return twins, mirrored
 
@@ -705,7 +750,11 @@ def candidate_pairs(
                         continue
                     if is_own_pk and target.table["id"] == table["id"]:
                         continue
-                    if families and families.is_cross_family_copy(table["id"], target.table["id"]):
+                    if (
+                        families
+                        and families.is_cross_family_copy(table["id"], target.table["id"])
+                        and not families.names_family_of(col["name"], target.table["id"])
+                    ):
                         continue
                     if is_own_pk and (
                         (extends and target.table["id"] == extends[0])  # scored as an extension below

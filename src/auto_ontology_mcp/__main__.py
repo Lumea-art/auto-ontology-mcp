@@ -58,7 +58,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         if not url:
             sys.exit(f"--datasource expects name=url, got {spec!r}")
         svc = mcp.service  # type: ignore[attr-defined]
-        if not svc.store.datasource_by_name(name) or svc.store.datasource_by_name(name)["url"] != url:
+        known = svc.store.datasource_by_name(name)
+        if not known or known["url"] not in (url, svc.datasource_url(url)):
             logging.getLogger(__name__).info("registering datasource %s", name)
             svc.add_datasource(name, url, scan=True)
 
@@ -70,6 +71,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     from .http_auth import TokenMiddleware
 
+    mcp.service.serves_http = True  # type: ignore[attr-defined]
     host = args.host or settings.host
     port = args.port or settings.port
     svc = mcp.service  # type: ignore[attr-defined]
@@ -288,6 +290,8 @@ def cmd_remove(args: argparse.Namespace) -> None:
     ds = svc.ds(args.name)
     with svc.store.tx() as con:
         con.execute("DELETE FROM datasource WHERE id = ?", (ds["id"],))
+    svc.connections.forget(ds["id"])
+    svc.connections.copies.remove(ds["id"])
     print(f"Removed datasource {ds['name']} and its ontology.")
 
 
@@ -424,7 +428,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("add", help="register a datasource and scan it")
     p.add_argument("name")
-    p.add_argument("url", help="SQLAlchemy URL")
+    p.add_argument("url", help="SQLAlchemy URL, or the path of a CSV, TSV, JSON, JSONL or XLSX file or a folder of them")
     p.add_argument("--description", default=None)
     p.add_argument("--schemas", default=None, help="comma-separated schemas to include")
     p.add_argument("--tables", default=None, help=TABLES_HELP + " (saved with the datasource)")
@@ -432,7 +436,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-scan", action="store_true")
     p.set_defaults(func=cmd_add)
 
-    p = sub.add_parser("scan", help="re-scan a datasource")
+    p = sub.add_parser("scan", help="re-scan a datasource (and read its files again)")
     p.add_argument("name")
     p.add_argument("--no-profile", action="store_true")
     p.add_argument("--tables", default=None, help=TABLES_HELP + " (this scan only)")
