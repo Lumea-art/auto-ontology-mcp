@@ -309,9 +309,10 @@ class Validator:
         seen: set[frozenset] = set()
         used_pairs: set[tuple[str, str, str, str]] = set()
 
-        def pair_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+        def pair_key(row: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
             return (
-                row["source_table"].casefold(), row["source_column"].casefold(),
+                (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
+                row["source_column"].casefold(), (row.get("target_schema") or "").casefold(),
                 row["target_table"].casefold(), row["target_column"].casefold(),
             )
 
@@ -393,36 +394,67 @@ class Validator:
                 fanned.add(((ca.get("schema_name") or "", ca["table_name"]), (cb.get("schema_name") or "", cb["table_name"])))
             elif cb.get("is_unique") and not ca.get("is_unique"):
                 fanned.add(((cb.get("schema_name") or "", cb["table_name"]), (ca.get("schema_name") or "", ca["table_name"])))
-        if used_pairs:
+        # Columns fixed to the same literal on both sides of a relationship join those rows too:
+        # multi-tenant queries often pin tenant_id in WHERE instead of ON.
+        literals: dict[tuple[str, str, str], Any] = {}
+        for entry in [*analysis.string_filters, *analysis.numeric_filters]:
+            values = entry.get("values") or []
+            if entry.get("op") != "EQ" or len(values) != 1 or isinstance(values[0], bool):
+                continue
+            column = entry["column"]
+            literals[(column.schema.casefold(), column.table.casefold(), column.column.casefold())] = values[0]
+        effective = set(used_pairs)
+        for row in self.rels:
+            if row["status"] != "accepted":
+                continue
+            source_column = (
+                (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
+                row["source_column"].casefold(),
+            )
+            target_column = (
+                (row.get("target_schema") or "").casefold(), row["target_table"].casefold(),
+                row["target_column"].casefold(),
+            )
+            if source_column in literals and target_column in literals and literals[source_column] == literals[target_column]:
+                effective.add(pair_key(row))
+        if effective:
             # Every declared key, with its pairs in the key's order. A pair shared by two keys
             # (tenant_id in a multi-tenant schema) is in both, and each key is judged on its own.
             keys: dict[str, list[tuple[int, dict[str, Any]]]] = {}
             for row in self.rels:
-                if row["status"] != "accepted":
+                if row["status"] not in ("accepted", "rejected"):
                     continue
                 for member in row.get("constraints") or []:
                     keys.setdefault(member["name"], []).append((member.get("position") or 0, row))
-            complete = {
-                name for name, entries in keys.items()
-                if entries and {pair_key(row) for _, row in entries} <= used_pairs
-            }
-            covered: set[tuple[str, str, str, str]] = set()
-            for name in complete:
-                covered |= {pair_key(row) for _, row in keys[name]}
             rejected = {pair_key(row) for row in self.rels if row["status"] == "rejected"}
-            for name, entries in keys.items():
+            # A key with a reviewed-and-rejected pair is not suggested; the others are judged on
+            # their accepted pairs.
+            usable = {
+                name: [(pos, row) for pos, row in entries if row["status"] == "accepted"]
+                for name, entries in keys.items()
+            }
+            usable = {
+                name: entries for name, entries in usable.items()
+                if entries and not ({pair_key(row) for _, row in keys[name]} & rejected)
+            }
+            complete = {
+                name for name, entries in usable.items()
+                if {pair_key(row) for _, row in entries} <= effective
+            }
+            covered: set[tuple[str, str, str, str, str, str]] = set()
+            for name in complete:
+                covered |= {pair_key(row) for _, row in usable[name]}
+            for name, entries in usable.items():
                 if name in complete or len(entries) < 2:
                     continue
                 entries.sort(key=lambda item: item[0])
                 pairs = [pair_key(row) for _, row in entries]
-                if any(p in rejected for p in pairs):
-                    continue  # a pair was reviewed and rejected; the key is not one to suggest
-                used_here = [p for p in pairs if p in used_pairs]
+                used_here = [p for p in pairs if p in effective]
                 if not used_here:
                     continue
                 if all(p in covered for p in used_here):
                     continue  # what the query does use is a complete key of its own
-                missing = [row for (_, row), p in zip(entries, pairs) if p not in used_pairs]
+                missing = [row for (_, row), p in zip(entries, pairs) if p not in effective]
                 columns_txt = ", ".join(row["source_column"] for _, row in entries)
                 condition = " AND ".join(
                     f"{row['source_table']}.{row['source_column']} = {row['target_table']}.{row['target_column']}"

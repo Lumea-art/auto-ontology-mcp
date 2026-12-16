@@ -32,7 +32,7 @@ from .datasources import (
     sqlglot_dialect,
 )
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
-from .graph import JoinGraph, shared_parents
+from .graph import JoinGraph, key_holder, shared_parents
 from .inference import detect_table_families, join_pair, names_own_table
 from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
 from .naming import clean_label, compact, find_term, id_base, to_label
@@ -1026,7 +1026,7 @@ class OntologyService:
             for rows in by_key.values():
                 rows.sort(key=lambda item: item[0])
                 columns = ", ".join(r["source_column"] for _, r in rows)
-                first = rows[0][1]
+                first = key_holder(rows)
                 role = first.get("role") or "default"
                 default = ", DEFAULT" if any(r.get("is_default") for _, r in rows) else ""
                 entries.append(f"{columns} (role: {role}{default}) [{first['id']}]")

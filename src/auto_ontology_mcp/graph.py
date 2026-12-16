@@ -33,6 +33,19 @@ def shared_parents(hops: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"parent": p, "children": c} for p, c in children.items() if len(c) >= 2]
 
 
+def key_holder(entries: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+    """The relationship row that stands for a declared key.
+
+    A key sharing a column with another (tenant_id in both the buyer and the seller key) takes
+    its id, role and description from a pair only this key lists, so each key keeps its own id and
+    role; when every pair is shared, the first pair in the key's order stands for it.
+    """
+    for _, row in entries:
+        if len(row.get("constraints") or []) == 1:
+            return row
+    return entries[0][1]
+
+
 class JoinGraph:
     def __init__(self, relationships: list[dict[str, Any]], tables: list[dict[str, Any]]) -> None:
         self.tables = {t["id"]: t for t in tables}
@@ -52,7 +65,7 @@ class JoinGraph:
                 groups.setdefault(member["name"], []).append((member.get("position") or 0, r))
         for entries in groups.values():
             entries.sort(key=lambda item: item[0])
-            rel = dict(entries[0][1])
+            rel = dict(key_holder(entries))
             rel["pairs"] = [(row["source_column"], row["target_column"]) for _, row in entries]
             rel["is_default"] = any(row.get("is_default") for _, row in entries)
             s, t = rel["source_table_id"], rel["target_table_id"]

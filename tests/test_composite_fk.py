@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from auto_ontology_mcp.service import OntologyService
@@ -168,3 +169,65 @@ def test_a_single_column_key_sharing_a_pair_with_a_composite_one(settings, tmp_p
     partial = svc.validate_sql("SELECT * FROM a JOIN p ON a.b = p.y")
     warnings = [w for w in partial["warnings"] if "composite" in w]
     assert warnings and "a.a = p.x" in warnings[0]
+
+
+TENANT_DDL = """
+    CREATE TABLE users (tenant_id INTEGER, id INTEGER, name TEXT, PRIMARY KEY (tenant_id, id));
+    CREATE TABLE orders (order_id INTEGER PRIMARY KEY, tenant_id INTEGER, buyer_id INTEGER, seller_id INTEGER,
+        FOREIGN KEY (tenant_id, buyer_id) REFERENCES users(tenant_id, id),
+        FOREIGN KEY (tenant_id, seller_id) REFERENCES users(tenant_id, id));
+    INSERT INTO users VALUES (1,1,'a'),(1,2,'b'),(2,1,'c'),(2,2,'d');
+    INSERT INTO orders VALUES (1,1,1,2),(2,2,2,1);
+"""
+
+
+def test_roles_and_defaults_follow_the_pair_only_their_key_uses(settings, tmp_path):
+    svc = _service(settings, tmp_path, "roles", TENANT_DDL)
+
+    def entries():
+        group = next(
+            g for g in svc.list_relationships(status="accepted")["multi_role_joins"]
+            if g["from"] == "orders" and g["to"] == "users"
+        )
+        return group["relationships"]
+
+    first = entries()
+    seller_line = next(line for line in first if "seller_id" in line)
+    buyer_line = next(line for line in first if "buyer_id" in line)
+    seller_id = re.search(r"\[([^\]]+)\]", seller_line).group(1)
+    buyer_id = re.search(r"\[([^\]]+)\]", buyer_line).group(1)
+    assert seller_id != buyer_id
+
+    svc.set_relationship("update", relationship_id=seller_id, role="seller", is_default=True)
+
+    second = entries()
+    seller_line = next(line for line in second if "seller_id" in line)
+    buyer_line = next(line for line in second if "buyer_id" in line)
+    assert "role: seller" in seller_line and "DEFAULT" in seller_line
+    assert "role: default" in buyer_line and "DEFAULT" not in buyer_line
+
+    hop = svc.find_join_path("orders", "users")["hops"][0]
+    assert hop["on"] == "orders.tenant_id = users.tenant_id AND orders.seller_id = users.id"
+    assert hop["role"] == "seller"
+
+
+def test_a_rejected_pair_drops_the_key_with_three_columns(settings, tmp_path):
+    svc = _service(settings, tmp_path, "three", """
+        CREATE TABLE p (x INTEGER, y INTEGER, z INTEGER, PRIMARY KEY (x, y, z));
+        CREATE TABLE l (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER,
+            FOREIGN KEY (a, b, c) REFERENCES p(x, y, z));
+        INSERT INTO p VALUES (1,2,3);
+        INSERT INTO l VALUES (1,1,2,3);
+    """)
+    svc.set_relationship("reject", source="l.a", target="p.x")
+
+    out = svc.validate_sql("SELECT l.id FROM l JOIN p ON l.b = p.y")
+    assert not any("composite" in w for w in out["warnings"])
+
+
+def test_a_half_join_pinned_to_the_same_literal_is_complete(settings, tmp_path):
+    svc = _service(settings, tmp_path, "pinned", TENANT_DDL)
+
+    sql = ("SELECT * FROM orders o JOIN users u ON o.buyer_id = u.id "
+           "WHERE o.tenant_id = 1 AND u.tenant_id = 1")
+    assert [w for w in svc.validate_sql(sql)["warnings"] if "composite" in w] == []
