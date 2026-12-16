@@ -1,0 +1,781 @@
+{
+ "version": "1",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms.",
+ "sets": {
+  "dev": {
+   "database": "demo",
+   "pairs": [
+    {
+     "id": "limit_no_order",
+     "kind": "limit_without_order",
+     "question": "Top 5 products by revenue",
+     "wrong": "SELECT product_id, SUM(line_total) r FROM order_lines GROUP BY product_id LIMIT 5",
+     "right": "SELECT product_id, SUM(line_total) r FROM order_lines GROUP BY product_id ORDER BY r DESC LIMIT 5"
+    },
+    {
+     "id": "order_text_number",
+     "kind": "number_as_text",
+     "question": "",
+     "wrong": "SELECT order_line_id FROM order_lines ORDER BY CAST(line_total AS TEXT) DESC LIMIT 5",
+     "right": "SELECT order_line_id FROM order_lines ORDER BY line_total DESC LIMIT 5"
+    },
+    {
+     "id": "date_wrong_fmt",
+     "kind": "date_format",
+     "question": "Orders in June 2024",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE order_date >= '06/01/2024' AND order_date < '07/01/2024'",
+     "right": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-06-01' AND order_date < '2024-07-01'"
+    },
+    {
+     "id": "date_unpadded",
+     "kind": "date_format",
+     "question": "Orders since June 2024",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-6-1'",
+     "right": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-06-01'"
+    },
+    {
+     "id": "or_precedence",
+     "kind": "or_precedence",
+     "question": "Delivered orders from Web or Phone channel",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status='Delivered' AND channel='Web' OR channel='Phone'",
+     "right": "SELECT COUNT(*) FROM orders WHERE status='Delivered' AND (channel='Web' OR channel='Phone')"
+    },
+    {
+     "id": "avg_of_avg",
+     "kind": "average_of_averages",
+     "question": "Average revenue per order line",
+     "wrong": "SELECT AVG(a) FROM (SELECT order_id, AVG(line_total) a FROM order_lines GROUP BY order_id)",
+     "right": "SELECT AVG(line_total) FROM order_lines"
+    },
+    {
+     "id": "count_orders_lines",
+     "kind": "fan_out",
+     "question": "How many orders have at least one order line?",
+     "wrong": "SELECT COUNT(o.order_id) FROM orders o JOIN order_lines l ON l.order_id=o.order_id",
+     "right": "SELECT COUNT(DISTINCT o.order_id) FROM orders o JOIN order_lines l ON l.order_id=o.order_id"
+    },
+    {
+     "id": "count_col_null",
+     "kind": "count_skips_null",
+     "question": "How many customers are there?",
+     "wrong": "SELECT COUNT(email) FROM customers",
+     "right": "SELECT COUNT(*) FROM customers"
+    },
+    {
+     "id": "not_in_null",
+     "kind": "not_in_null",
+     "question": "Employees who manage nobody",
+     "wrong": "SELECT COUNT(*) FROM employees WHERE employee_id NOT IN (SELECT manager_id FROM employees)",
+     "right": "SELECT COUNT(*) FROM employees WHERE employee_id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL)"
+    },
+    {
+     "id": "not_paren_in_null",
+     "kind": "not_in_null",
+     "question": "Employees who manage nobody",
+     "wrong": "SELECT COUNT(*) FROM employees WHERE NOT (employee_id IN (SELECT manager_id FROM employees))",
+     "right": "SELECT COUNT(*) FROM employees WHERE NOT (employee_id IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL))"
+    },
+    {
+     "id": "eq_null",
+     "kind": "null_comparison",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM employees WHERE manager_id = NULL",
+     "right": "SELECT COUNT(*) FROM employees WHERE manager_id IS NULL"
+    },
+    {
+     "id": "neq_null",
+     "kind": "negative_filter_null",
+     "question": "Employees not managed by 1",
+     "wrong": "SELECT COUNT(*) FROM employees WHERE manager_id <> 1",
+     "right": "SELECT COUNT(*) FROM employees WHERE manager_id <> 1 OR manager_id IS NULL"
+    },
+    {
+     "id": "left_join_where",
+     "kind": "outer_join_filter",
+     "question": "All customers with count of cancelled orders",
+     "wrong": "SELECT COUNT(*) FROM customers c LEFT JOIN orders o ON o.customer_id=c.customer_id WHERE o.status='Cancelled'",
+     "right": "SELECT COUNT(*) FROM customers c LEFT JOIN orders o ON o.customer_id=c.customer_id AND o.status='Cancelled'"
+    },
+    {
+     "id": "left_count_star",
+     "kind": "outer_join_count_star",
+     "question": "Orders per customer including those with none",
+     "wrong": "SELECT c.customer_id, COUNT(*) FROM customers c LEFT JOIN orders o ON o.customer_id=c.customer_id AND o.status='Cancelled' GROUP BY c.customer_id",
+     "right": "SELECT c.customer_id, COUNT(o.order_id) FROM customers c LEFT JOIN orders o ON o.customer_id=c.customer_id AND o.status='Cancelled' GROUP BY c.customer_id"
+    },
+    {
+     "id": "union_dedup",
+     "kind": "union_dedup",
+     "question": "",
+     "wrong": "SELECT SUM(x) FROM (SELECT quantity x FROM order_lines WHERE product_id=1 UNION SELECT quantity FROM order_lines WHERE product_id=2)",
+     "right": "SELECT SUM(x) FROM (SELECT quantity x FROM order_lines WHERE product_id=1 UNION ALL SELECT quantity FROM order_lines WHERE product_id=2)"
+    },
+    {
+     "id": "sum_distinct",
+     "kind": "distinct_measure",
+     "question": "Total revenue",
+     "wrong": "SELECT SUM(DISTINCT line_total) FROM order_lines",
+     "right": "SELECT SUM(line_total) FROM order_lines"
+    },
+    {
+     "id": "fanout_cte",
+     "kind": "fan_out",
+     "question": "",
+     "wrong": "WITH x AS (SELECT p.product_id,p.unit_price FROM products p JOIN order_lines l ON l.product_id=p.product_id) SELECT SUM(unit_price) FROM x",
+     "right": "SELECT SUM(unit_price) FROM products"
+    },
+    {
+     "id": "fanout_subq",
+     "kind": "fan_out",
+     "question": "",
+     "wrong": "SELECT SUM(x.unit_price) FROM (SELECT * FROM products) x JOIN order_lines l ON l.product_id=x.product_id",
+     "right": "SELECT SUM(x.unit_price) FROM (SELECT * FROM products) x"
+    },
+    {
+     "id": "wrong_join_cte",
+     "kind": "wrong_join",
+     "question": "",
+     "wrong": "WITH o AS (SELECT * FROM orders) SELECT COUNT(*) FROM o JOIN customers c ON c.customer_id=o.order_id",
+     "right": "WITH o AS (SELECT * FROM orders) SELECT COUNT(*) FROM o JOIN customers c ON c.customer_id=o.customer_id"
+    },
+    {
+     "id": "cross_join",
+     "kind": "cartesian",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders o, customers c WHERE o.status='Delivered'",
+     "right": "SELECT COUNT(*) FROM orders o, customers c WHERE o.customer_id=c.customer_id AND o.status='Delivered'"
+    },
+    {
+     "id": "percent_mult",
+     "kind": "percent_scale",
+     "question": "Revenue after applying the discount",
+     "wrong": "SELECT SUM(line_total*(1-discount_pct/100)) FROM order_lines",
+     "right": "SELECT SUM(line_total*(1-discount_pct)) FROM order_lines"
+    },
+    {
+     "id": "int_div",
+     "kind": "integer_division",
+     "question": "Share of delivered orders",
+     "wrong": "SELECT COUNT(CASE WHEN status='Delivered' THEN 1 END)/COUNT(*) FROM orders",
+     "right": "SELECT 1.0*COUNT(CASE WHEN status='Delivered' THEN 1 END)/COUNT(*) FROM orders"
+    },
+    {
+     "id": "like_case",
+     "kind": "literal",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status LIKE 'Canceled%'",
+     "right": "SELECT COUNT(*) FROM orders WHERE status LIKE 'Cancelled%'"
+    },
+    {
+     "id": "in_bad_member",
+     "kind": "literal",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status IN ('Delivered','shipped')",
+     "right": "SELECT COUNT(*) FROM orders WHERE status IN ('Delivered','Shipped')"
+    },
+    {
+     "id": "group_by_name",
+     "kind": "group_by_label",
+     "question": "Orders per customer",
+     "wrong": "SELECT c.customer_name, COUNT(*) FROM customers c JOIN orders o ON o.customer_id=c.customer_id GROUP BY c.customer_name",
+     "right": "SELECT c.customer_id, c.customer_name, COUNT(*) FROM customers c JOIN orders o ON o.customer_id=c.customer_id GROUP BY c.customer_id, c.customer_name"
+    },
+    {
+     "id": "window_no_partition",
+     "kind": "window_without_partition",
+     "question": "Latest order per customer",
+     "wrong": "SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (ORDER BY order_date DESC) rn FROM orders) WHERE rn=1",
+     "right": "SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date DESC) rn FROM orders) WHERE rn=1"
+    },
+    {
+     "id": "exists_uncorrelated",
+     "kind": "uncorrelated_exists",
+     "question": "Customers with cancelled orders",
+     "wrong": "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.status='Cancelled')",
+     "right": "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id=c.customer_id AND o.status='Cancelled')"
+    },
+    {
+     "id": "subq_outer_col",
+     "kind": "outer_column_in_subquery",
+     "question": "Customers with a cancelled order",
+     "wrong": "SELECT COUNT(*) FROM customers WHERE customer_id IN (SELECT customer_id FROM products)",
+     "right": "SELECT COUNT(*) FROM customers WHERE customer_id IN (SELECT customer_id FROM orders WHERE status='Cancelled')"
+    },
+    {
+     "id": "self_tautology",
+     "kind": "cartesian",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders o JOIN order_lines l ON l.order_id=l.order_id",
+     "right": "SELECT COUNT(*) FROM orders o JOIN order_lines l ON l.order_id=o.order_id"
+    },
+    {
+     "id": "max_text_num",
+     "kind": "number_as_text",
+     "question": "",
+     "wrong": "SELECT MAX(CAST(line_total AS TEXT)) FROM order_lines",
+     "right": "SELECT MAX(line_total) FROM order_lines"
+    },
+    {
+     "id": "scalar_subq_multi",
+     "kind": "scalar_subquery_rows",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE customer_id = (SELECT customer_id FROM customers WHERE segment='Consumer')",
+     "right": "SELECT COUNT(*) FROM orders WHERE customer_id IN (SELECT customer_id FROM customers WHERE segment='Consumer')"
+    },
+    {
+     "id": "contradiction",
+     "kind": "contradiction",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status='Delivered' AND status='Shipped'",
+     "right": "SELECT COUNT(*) FROM orders WHERE status IN ('Delivered','Shipped')"
+    },
+    {
+     "id": "tautology_or_neq",
+     "kind": "tautology",
+     "question": "",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status<>'Delivered' OR status<>'Shipped'",
+     "right": "SELECT COUNT(*) FROM orders WHERE status NOT IN ('Delivered','Shipped')"
+    }
+   ],
+   "clean": [
+    {
+     "id": "latest_order_per_customer",
+     "question": "Latest order per customer",
+     "sql": "SELECT customer_id, order_id FROM (SELECT customer_id, order_id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date DESC, order_id DESC) AS rn FROM orders) AS r WHERE rn = 1"
+    },
+    {
+     "id": "most_recent_order_overall",
+     "question": "What is the most recent order?",
+     "sql": "SELECT order_id FROM (SELECT order_id, ROW_NUMBER() OVER (ORDER BY order_date DESC, order_id DESC) AS rn FROM orders) AS r WHERE rn = 1"
+    },
+    {
+     "id": "running_total",
+     "question": "Running revenue by day",
+     "sql": "SELECT d, SUM(rev) OVER (ORDER BY d) AS running FROM (SELECT o.order_date AS d, SUM(l.line_total) AS rev FROM orders o JOIN order_lines l ON l.order_id = o.order_id GROUP BY o.order_date) AS x ORDER BY d"
+    },
+    {
+     "id": "rank_products",
+     "question": "Rank products by revenue",
+     "sql": "SELECT product_id, RANK() OVER (ORDER BY SUM(line_total) DESC) AS r FROM order_lines GROUP BY product_id ORDER BY r"
+    },
+    {
+     "id": "share_of_total",
+     "question": "Share of revenue by product",
+     "sql": "SELECT product_id, 1.0 * SUM(line_total) / SUM(SUM(line_total)) OVER () AS share FROM order_lines GROUP BY product_id ORDER BY share DESC"
+    },
+    {
+     "id": "month_over_month",
+     "question": "Orders per month and the change",
+     "sql": "WITH m AS (SELECT strftime('%Y-%m', order_date) AS ym, COUNT(*) AS n FROM orders GROUP BY 1) SELECT ym, n, n - LAG(n) OVER (ORDER BY ym) AS change FROM m ORDER BY ym"
+    },
+    {
+     "id": "exists_correlated",
+     "question": "Customers with a cancelled order",
+     "sql": "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id AND o.status = 'Cancelled')"
+    },
+    {
+     "id": "anti_join",
+     "question": "Customers who never ordered",
+     "sql": "SELECT COUNT(*) FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id WHERE o.order_id IS NULL"
+    },
+    {
+     "id": "not_exists",
+     "question": "Customers without returns",
+     "sql": "SELECT COUNT(*) FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id AND o.status = 'Returned')"
+    },
+    {
+     "id": "union_of_ids",
+     "question": "Customers who ordered by web or by phone",
+     "sql": "SELECT COUNT(*) FROM (SELECT customer_id FROM orders WHERE channel = 'Web' UNION SELECT customer_id FROM orders WHERE channel = 'Phone') AS u"
+    },
+    {
+     "id": "union_all_parts",
+     "question": "Units of product 1 and product 2",
+     "sql": "SELECT SUM(q) FROM (SELECT quantity AS q FROM order_lines WHERE product_id = 1 UNION ALL SELECT quantity FROM order_lines WHERE product_id = 2) AS u"
+    },
+    {
+     "id": "union_labels",
+     "question": "All cities and states by name",
+     "sql": "SELECT city_name FROM cities UNION SELECT state_name FROM states ORDER BY 1"
+    },
+    {
+     "id": "group_id_and_name",
+     "question": "Orders per customer",
+     "sql": "SELECT c.customer_id, c.customer_name, COUNT(*) AS n FROM customers c JOIN orders o ON o.customer_id = c.customer_id GROUP BY c.customer_id, c.customer_name ORDER BY n DESC"
+    },
+    {
+     "id": "group_unique_label",
+     "question": "Customers per state",
+     "sql": "SELECT s.state_name, COUNT(*) AS n FROM customers c JOIN cities ci ON ci.city_id = c.delivery_city_id JOIN states s ON s.state_id = ci.state_id GROUP BY s.state_name"
+    },
+    {
+     "id": "group_category_text",
+     "question": "Employees per job title",
+     "sql": "SELECT job_title, COUNT(*) AS n FROM employees GROUP BY job_title"
+    },
+    {
+     "id": "shared_names",
+     "question": "Which customer names are used more than once?",
+     "sql": "SELECT customer_name, COUNT(*) AS n FROM customers GROUP BY customer_name HAVING COUNT(*) > 1"
+    },
+    {
+     "id": "count_filled_column",
+     "question": "How many customers have an email address?",
+     "sql": "SELECT COUNT(email) FROM customers"
+    },
+    {
+     "id": "left_join_count_key",
+     "question": "Orders per customer including those with none",
+     "sql": "SELECT c.customer_id, COUNT(o.order_id) AS n FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id GROUP BY c.customer_id"
+    },
+    {
+     "id": "average_order_value",
+     "question": "What is the average order value?",
+     "sql": "SELECT AVG(total) FROM (SELECT order_id, SUM(line_total) AS total FROM order_lines GROUP BY order_id) AS t"
+    },
+    {
+     "id": "asked_average_of_averages",
+     "question": "What is the mean of each order's average line total?",
+     "sql": "SELECT AVG(a) FROM (SELECT order_id, AVG(line_total) AS a FROM order_lines GROUP BY order_id) AS t"
+    },
+    {
+     "id": "sample_rows",
+     "question": "Show me a few example orders",
+     "sql": "SELECT * FROM orders LIMIT 5"
+    },
+    {
+     "id": "pre_aggregated_join",
+     "question": "List price and revenue of every product",
+     "sql": "SELECT p.product_id, p.unit_price, r.rev FROM products p JOIN (SELECT product_id, SUM(line_total) AS rev FROM order_lines GROUP BY product_id) r ON r.product_id = p.product_id"
+    },
+    {
+     "id": "sum_after_pre_aggregate",
+     "question": "Total list price of products that sold",
+     "sql": "SELECT SUM(p.unit_price) FROM products p JOIN (SELECT product_id, SUM(quantity) AS q FROM order_lines GROUP BY product_id) s ON s.product_id = p.product_id"
+    },
+    {
+     "id": "multi_cte",
+     "question": "Revenue per active customer segment",
+     "sql": "WITH per_order AS (SELECT order_id, SUM(line_total) AS total FROM order_lines GROUP BY order_id), per_customer AS (SELECT o.customer_id, SUM(p.total) AS total FROM orders o JOIN per_order p ON p.order_id = o.order_id GROUP BY o.customer_id) SELECT c.segment, SUM(pc.total) AS revenue FROM customers c JOIN per_customer pc ON pc.customer_id = c.customer_id WHERE c.is_active = 1 GROUP BY c.segment"
+    },
+    {
+     "id": "detail_grain_cte",
+     "question": "Revenue by channel",
+     "sql": "WITH lines AS (SELECT o.channel, l.line_total FROM orders o JOIN order_lines l ON l.order_id = o.order_id) SELECT channel, SUM(line_total) AS revenue FROM lines GROUP BY channel"
+    },
+    {
+     "id": "explicit_or_parens",
+     "question": "",
+     "sql": "SELECT COUNT(*) FROM orders WHERE (status = 'Delivered' AND channel = 'Web') OR status = 'Shipped'"
+    },
+    {
+     "id": "or_of_ands",
+     "question": "",
+     "sql": "SELECT COUNT(*) FROM orders WHERE status = 'Delivered' AND channel = 'Web' OR status = 'Shipped' AND channel = 'Store'"
+    },
+    {
+     "id": "iso_range",
+     "question": "Orders in June 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-06-01' AND order_date < '2024-07-01'"
+    },
+    {
+     "id": "year_prefix",
+     "question": "Orders since 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024'"
+    },
+    {
+     "id": "month_text",
+     "question": "Orders in June 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE substr(order_date, 1, 7) = '2024-06'"
+    },
+    {
+     "id": "month_like",
+     "question": "Orders in June 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date LIKE '2024-06%'"
+    },
+    {
+     "id": "above_average_price",
+     "question": "Products priced above average",
+     "sql": "SELECT product_name FROM products WHERE unit_price > (SELECT AVG(unit_price) FROM products)"
+    },
+    {
+     "id": "scalar_by_key",
+     "question": "Who placed order 5?",
+     "sql": "SELECT customer_name FROM customers WHERE customer_id = (SELECT customer_id FROM orders WHERE order_id = 5)"
+    },
+    {
+     "id": "scalar_limit_one",
+     "question": "Who placed the latest order?",
+     "sql": "SELECT customer_name FROM customers WHERE customer_id = (SELECT customer_id FROM orders ORDER BY order_date DESC, order_id DESC LIMIT 1)"
+    },
+    {
+     "id": "correlated_count",
+     "question": "Orders per customer",
+     "sql": "SELECT c.customer_id, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.customer_id) AS n FROM customers c"
+    },
+    {
+     "id": "discount_as_percent",
+     "question": "Average discount in percent",
+     "sql": "SELECT AVG(discount_pct) * 100 FROM order_lines"
+    },
+    {
+     "id": "net_price",
+     "question": "Revenue after discount",
+     "sql": "SELECT SUM(quantity * unit_price * (1 - discount_pct)) FROM order_lines"
+    },
+    {
+     "id": "population_in_thousands",
+     "question": "City population in thousands",
+     "sql": "SELECT city_name, population / 1000.0 FROM cities ORDER BY population DESC"
+    },
+    {
+     "id": "pivot_case",
+     "question": "Orders by channel and status",
+     "sql": "SELECT channel, SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) AS delivered, SUM(CASE WHEN status = 'Returned' THEN 1 ELSE 0 END) AS returned FROM orders GROUP BY channel"
+    },
+    {
+     "id": "neither_status",
+     "question": "Orders neither delivered nor shipped",
+     "sql": "SELECT COUNT(*) FROM orders WHERE status <> 'Delivered' AND status <> 'Shipped'"
+    },
+    {
+     "id": "bounded_quantity",
+     "question": "",
+     "sql": "SELECT COUNT(*) FROM order_lines WHERE quantity >= 2 AND quantity <= 4"
+    },
+    {
+     "id": "not_in_guarded",
+     "question": "Employees who manage nobody",
+     "sql": "SELECT COUNT(*) FROM employees WHERE employee_id NOT IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL)"
+    },
+    {
+     "id": "self_join",
+     "question": "Employees and their managers",
+     "sql": "SELECT e.full_name, m.full_name AS manager FROM employees e LEFT JOIN employees m ON m.employee_id = e.manager_id"
+    },
+    {
+     "id": "recursive_reports",
+     "question": "Everyone under employee 1",
+     "sql": "WITH RECURSIVE r(id) AS (SELECT employee_id FROM employees WHERE employee_id = 1 UNION ALL SELECT e.employee_id FROM employees e JOIN r ON e.manager_id = r.id) SELECT COUNT(*) FROM r"
+    }
+   ]
+  },
+  "holdout": {
+   "database": "subscriptions",
+   "pairs": [
+    {
+     "id": "top_seats_no_order",
+     "kind": "limit_without_order",
+     "question": "Which 3 accounts have the most seats?",
+     "wrong": "SELECT account_id, SUM(seats) AS total_seats FROM subscriptions GROUP BY account_id LIMIT 3",
+     "right": "SELECT account_id, SUM(seats) AS total_seats FROM subscriptions GROUP BY account_id ORDER BY total_seats DESC LIMIT 3"
+    },
+    {
+     "id": "seats_sorted_as_text",
+     "kind": "number_as_text",
+     "question": "Largest subscriptions by seats",
+     "wrong": "SELECT subscription_id, seats FROM subscriptions ORDER BY CAST(seats AS VARCHAR) DESC, subscription_id LIMIT 5",
+     "right": "SELECT subscription_id, seats FROM subscriptions ORDER BY seats DESC, subscription_id LIMIT 5"
+    },
+    {
+     "id": "max_seats_as_text",
+     "kind": "number_as_text",
+     "question": "",
+     "wrong": "SELECT MAX(CAST(seats AS TEXT)) FROM subscriptions WHERE state = 'active'",
+     "right": "SELECT MAX(seats) FROM subscriptions WHERE state = 'active'"
+    },
+    {
+     "id": "invoices_day_first",
+     "kind": "date_format",
+     "question": "Invoices issued in March 2024",
+     "wrong": "SELECT COUNT(*) FROM invoices WHERE issued_on BETWEEN '01-03-2024' AND '31-03-2024'",
+     "right": "SELECT COUNT(*) FROM invoices WHERE issued_on BETWEEN '2024-03-01' AND '2024-03-31'"
+    },
+    {
+     "id": "usage_iso_on_us_dates",
+     "kind": "date_format",
+     "question": "API calls since March 2024",
+     "wrong": "SELECT SUM(api_calls) FROM usage_daily WHERE usage_day >= '2024-03-01'",
+     "right": "SELECT SUM(api_calls) FROM usage_daily WHERE substr(usage_day, 7, 4) || '-' || substr(usage_day, 1, 2) >= '2024-03'"
+    },
+    {
+     "id": "started_before_unpadded",
+     "kind": "date_format",
+     "question": "Subscriptions started before September 2024",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE started_on < '2024-9-1'",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE started_on < '2024-09-01'"
+    },
+    {
+     "id": "month_label_unpadded",
+     "kind": "date_format",
+     "question": "Invoices in May 2024",
+     "wrong": "SELECT COUNT(*) FROM invoices WHERE strftime('%Y-%m', issued_on) = '2024-5'",
+     "right": "SELECT COUNT(*) FROM invoices WHERE strftime('%Y-%m', issued_on) = '2024-05'"
+    },
+    {
+     "id": "active_plan_or",
+     "kind": "or_precedence",
+     "question": "Active subscriptions on plan 2 or plan 3",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE state = 'active' AND plan_id = 2 OR plan_id = 3",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE state = 'active' AND (plan_id = 2 OR plan_id = 3)"
+    },
+    {
+     "id": "country_or_first",
+     "kind": "or_precedence",
+     "question": "Accounts from Korea or Japan created since 2024",
+     "wrong": "SELECT COUNT(*) FROM accounts WHERE country = 'KR' OR country = 'JP' AND created_on >= '2024-01-01'",
+     "right": "SELECT COUNT(*) FROM accounts WHERE (country = 'KR' OR country = 'JP') AND created_on >= '2024-01-01'"
+    },
+    {
+     "id": "avg_invoice_by_subscription",
+     "kind": "average_of_averages",
+     "question": "What is the average invoice amount?",
+     "wrong": "WITH per_sub AS (SELECT subscription_id, AVG(amount) AS avg_amount FROM invoices GROUP BY subscription_id) SELECT AVG(avg_amount) FROM per_sub",
+     "right": "SELECT AVG(amount) FROM invoices"
+    },
+    {
+     "id": "tickets_counted_by_score",
+     "kind": "count_skips_null",
+     "question": "How many support tickets were opened in 2024?",
+     "wrong": "SELECT COUNT(satisfaction) FROM support_tickets WHERE opened_at >= '2024-01-01' AND opened_at < '2025-01-01'",
+     "right": "SELECT COUNT(*) FROM support_tickets WHERE opened_at >= '2024-01-01' AND opened_at < '2025-01-01'"
+    },
+    {
+     "id": "agents_leading_nobody",
+     "kind": "not_in_null",
+     "question": "Agents who lead nobody",
+     "wrong": "SELECT COUNT(*) FROM agents a WHERE NOT (a.agent_id IN (SELECT b.lead_id FROM agents b))",
+     "right": "SELECT COUNT(*) FROM agents a WHERE NOT EXISTS (SELECT 1 FROM agents b WHERE b.lead_id = a.agent_id)"
+    },
+    {
+     "id": "cancelled_neq_null",
+     "kind": "null_comparison",
+     "question": "How many subscriptions have been cancelled?",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on <> NULL",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on IS NOT NULL"
+    },
+    {
+     "id": "tickets_per_agent_star",
+     "kind": "outer_join_count_star",
+     "question": "Tickets per agent, including agents with none",
+     "wrong": "SELECT a.agent_id, COUNT(*) AS tickets FROM agents a LEFT JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id",
+     "right": "SELECT a.agent_id, COUNT(t.ticket_id) AS tickets FROM agents a LEFT JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id"
+    },
+    {
+     "id": "billed_union",
+     "kind": "union_dedup",
+     "question": "Total billed in January and February 2024",
+     "wrong": "SELECT SUM(amount) FROM (SELECT amount FROM invoices WHERE issued_on LIKE '2024-01%' UNION SELECT amount FROM invoices WHERE issued_on LIKE '2024-02%') AS m",
+     "right": "SELECT SUM(amount) FROM (SELECT amount FROM invoices WHERE issued_on LIKE '2024-01%' UNION ALL SELECT amount FROM invoices WHERE issued_on LIKE '2024-02%') AS m"
+    },
+    {
+     "id": "avg_distinct_amount",
+     "kind": "distinct_measure",
+     "question": "Average invoice amount",
+     "wrong": "SELECT AVG(DISTINCT amount) FROM invoices",
+     "right": "SELECT AVG(amount) FROM invoices"
+    },
+    {
+     "id": "seats_through_invoices_cte",
+     "kind": "fan_out",
+     "question": "Total seats of subscriptions that were invoiced",
+     "wrong": "WITH billed AS (SELECT s.subscription_id, s.seats, i.invoice_id FROM subscriptions s JOIN invoices i ON i.subscription_id = s.subscription_id) SELECT SUM(seats) FROM billed",
+     "right": "SELECT SUM(seats) FROM subscriptions WHERE subscription_id IN (SELECT subscription_id FROM invoices)"
+    },
+    {
+     "id": "seats_join_filtered_invoices",
+     "kind": "fan_out",
+     "question": "Total seats of subscriptions with a large invoice",
+     "wrong": "SELECT SUM(s.seats) FROM subscriptions s JOIN (SELECT subscription_id FROM invoices WHERE amount > 200) big ON big.subscription_id = s.subscription_id",
+     "right": "SELECT SUM(s.seats) FROM subscriptions s WHERE s.subscription_id IN (SELECT subscription_id FROM invoices WHERE amount > 200)"
+    },
+    {
+     "id": "tax_divided_by_100",
+     "kind": "percent_scale",
+     "question": "Total tax charged on invoices",
+     "wrong": "SELECT SUM(amount * tax_rate / 100) FROM invoices",
+     "right": "SELECT SUM(amount * tax_rate) FROM invoices"
+    },
+    {
+     "id": "tickets_per_agent_name",
+     "kind": "group_by_label",
+     "question": "How many tickets has each agent handled?",
+     "wrong": "SELECT a.agent_name, COUNT(*) AS tickets FROM agents a JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_name",
+     "right": "SELECT a.agent_id, a.agent_name, COUNT(*) AS tickets FROM agents a JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id, a.agent_name"
+    },
+    {
+     "id": "first_invoice_unpartitioned",
+     "kind": "window_without_partition",
+     "question": "First invoice of each subscription",
+     "wrong": "WITH ranked AS (SELECT invoice_id, subscription_id, ROW_NUMBER() OVER (ORDER BY issued_on, invoice_id) AS rn FROM invoices) SELECT subscription_id, invoice_id FROM ranked WHERE rn = 1",
+     "right": "WITH ranked AS (SELECT invoice_id, subscription_id, ROW_NUMBER() OVER (PARTITION BY subscription_id ORDER BY issued_on, invoice_id) AS rn FROM invoices) SELECT subscription_id, invoice_id FROM ranked WHERE rn = 1"
+    },
+    {
+     "id": "no_active_uncorrelated",
+     "kind": "uncorrelated_exists",
+     "question": "Accounts without an active subscription",
+     "wrong": "SELECT COUNT(*) FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.state = 'active')",
+     "right": "SELECT COUNT(*) FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.account_id = a.account_id AND s.state = 'active')"
+    },
+    {
+     "id": "payments_have_no_account",
+     "kind": "outer_column_in_subquery",
+     "question": "Accounts that paid by card",
+     "wrong": "SELECT COUNT(*) FROM accounts WHERE account_id IN (SELECT account_id FROM payments WHERE method = 'card')",
+     "right": "SELECT COUNT(*) FROM accounts WHERE account_id IN (SELECT s.account_id FROM payments p JOIN invoices i ON i.invoice_id = p.invoice_id JOIN subscriptions s ON s.subscription_id = i.subscription_id WHERE p.method = 'card')"
+    },
+    {
+     "id": "pro_plans_scalar",
+     "kind": "scalar_subquery_rows",
+     "question": "Subscriptions on a pro plan",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE plan_id = (SELECT plan_id FROM plans WHERE tier = 'pro')",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE plan_id IN (SELECT plan_id FROM plans WHERE tier = 'pro')"
+    },
+    {
+     "id": "seats_impossible_range",
+     "kind": "contradiction",
+     "question": "Subscriptions with fewer than 10 or more than 50 seats",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE seats > 50 AND seats < 10",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE seats > 50 OR seats < 10"
+    },
+    {
+     "id": "amount_between_reversed",
+     "kind": "contradiction",
+     "question": "Invoices between 50 and 300",
+     "wrong": "SELECT COUNT(*) FROM invoices WHERE amount BETWEEN 300 AND 50",
+     "right": "SELECT COUNT(*) FROM invoices WHERE amount BETWEEN 50 AND 300"
+    },
+    {
+     "id": "null_and_compared",
+     "kind": "contradiction",
+     "question": "Subscriptions still running or cancelled in 2025",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on IS NULL AND cancelled_on >= '2025-01-01'",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on IS NULL OR cancelled_on >= '2025-01-01'"
+    },
+    {
+     "id": "priority_always_true",
+     "kind": "tautology",
+     "question": "Tickets that are neither low nor normal priority",
+     "wrong": "SELECT COUNT(*) FROM support_tickets WHERE priority != 'low' OR priority != 'normal'",
+     "right": "SELECT COUNT(*) FROM support_tickets WHERE priority != 'low' AND priority != 'normal'"
+    },
+    {
+     "id": "last_day_cut_off",
+     "kind": "timestamp_end_of_day",
+     "question": "Tickets opened in March 2024",
+     "wrong": "SELECT COUNT(*) FROM support_tickets WHERE opened_at BETWEEN '2024-03-01' AND '2024-03-31'",
+     "right": "SELECT COUNT(*) FROM support_tickets WHERE opened_at >= '2024-03-01' AND opened_at < '2024-04-01'"
+    },
+    {
+     "id": "left_then_inner_join",
+     "kind": "outer_join_chain",
+     "question": "Number of plans per account, with accounts that never subscribed",
+     "wrong": "SELECT COUNT(DISTINCT a.account_id) FROM accounts a LEFT JOIN subscriptions s ON s.account_id = a.account_id JOIN plans p ON p.plan_id = s.plan_id",
+     "right": "SELECT COUNT(DISTINCT a.account_id) FROM accounts a LEFT JOIN subscriptions s ON s.account_id = a.account_id LEFT JOIN plans p ON p.plan_id = s.plan_id"
+    }
+   ],
+   "clean": [
+    {
+     "id": "active_by_plan",
+     "question": "Active subscriptions per plan",
+     "sql": "SELECT p.plan_name, COUNT(s.subscription_id) AS n FROM plans p LEFT JOIN subscriptions s ON s.plan_id = p.plan_id AND s.state = 'active' GROUP BY p.plan_name"
+    },
+    {
+     "id": "churned_2024",
+     "question": "Subscriptions cancelled in 2024",
+     "sql": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on >= '2024-01-01' AND cancelled_on < '2025-01-01'"
+    },
+    {
+     "id": "still_open",
+     "question": "Subscriptions that were never cancelled",
+     "sql": "SELECT COUNT(*) FROM subscriptions WHERE cancelled_on IS NULL"
+    },
+    {
+     "id": "top_accounts",
+     "question": "Top 3 accounts by billed amount",
+     "sql": "SELECT s.account_id, SUM(i.amount) AS billed FROM invoices i JOIN subscriptions s ON s.subscription_id = i.subscription_id GROUP BY s.account_id ORDER BY billed DESC LIMIT 3"
+    },
+    {
+     "id": "rank_within_country",
+     "question": "Top account per country by seats",
+     "sql": "WITH seats AS (SELECT a.country, a.account_id, SUM(s.seats) AS n FROM accounts a JOIN subscriptions s ON s.account_id = a.account_id GROUP BY a.country, a.account_id), ranked AS (SELECT country, account_id, n, ROW_NUMBER() OVER (PARTITION BY country ORDER BY n DESC, account_id) AS rn FROM seats) SELECT country, account_id, n FROM ranked WHERE rn = 1"
+    },
+    {
+     "id": "largest_invoice",
+     "question": "Which invoice is the largest?",
+     "sql": "SELECT invoice_id FROM (SELECT invoice_id, RANK() OVER (ORDER BY amount DESC) AS r FROM invoices) AS x WHERE r = 1"
+    },
+    {
+     "id": "tickets_by_team",
+     "question": "Tickets per team",
+     "sql": "SELECT a.team, COUNT(*) AS n FROM support_tickets t JOIN agents a ON a.agent_id = t.agent_id GROUP BY a.team"
+    },
+    {
+     "id": "scored_tickets",
+     "question": "How many tickets have a satisfaction score?",
+     "sql": "SELECT COUNT(satisfaction) FROM support_tickets"
+    },
+    {
+     "id": "average_score",
+     "question": "Average satisfaction score",
+     "sql": "SELECT AVG(satisfaction) FROM support_tickets"
+    },
+    {
+     "id": "unpaid_invoices",
+     "question": "Invoices without a payment",
+     "sql": "SELECT COUNT(*) FROM invoices i LEFT JOIN payments p ON p.invoice_id = i.invoice_id WHERE p.payment_id IS NULL"
+    },
+    {
+     "id": "paid_accounts_exists",
+     "question": "Accounts with a card payment",
+     "sql": "SELECT COUNT(*) FROM accounts a WHERE EXISTS (SELECT 1 FROM subscriptions s JOIN invoices i ON i.subscription_id = s.subscription_id JOIN payments p ON p.invoice_id = i.invoice_id WHERE s.account_id = a.account_id AND p.method = 'card')"
+    },
+    {
+     "id": "accounts_touching_us",
+     "question": "Accounts that opened a ticket or were invoiced",
+     "sql": "SELECT account_id FROM support_tickets UNION SELECT s.account_id FROM subscriptions s JOIN invoices i ON i.subscription_id = s.subscription_id"
+    },
+    {
+     "id": "net_of_tax",
+     "question": "Total billed including tax",
+     "sql": "SELECT SUM(amount * (1 + tax_rate)) FROM invoices"
+    },
+    {
+     "id": "average_account_bill",
+     "question": "Average billed amount per account",
+     "sql": "SELECT AVG(billed) FROM (SELECT s.account_id, SUM(i.amount) AS billed FROM subscriptions s JOIN invoices i ON i.subscription_id = s.subscription_id GROUP BY s.account_id) AS b"
+    },
+    {
+     "id": "us_date_month",
+     "question": "API calls in March 2024",
+     "sql": "SELECT SUM(api_calls) FROM usage_daily WHERE substr(usage_day, 1, 2) = '03' AND substr(usage_day, 7, 4) = '2024'"
+    },
+    {
+     "id": "us_date_equality",
+     "question": "API calls on 1 March 2024",
+     "sql": "SELECT SUM(api_calls) FROM usage_daily WHERE usage_day = '03/01/2024'"
+    },
+    {
+     "id": "account_and_referrer",
+     "question": "Accounts and who referred them",
+     "sql": "SELECT a.account_id, r.company_name AS referrer FROM accounts a LEFT JOIN accounts r ON r.account_id = a.referred_by"
+    },
+    {
+     "id": "big_or_enterprise",
+     "question": "",
+     "sql": "SELECT COUNT(*) FROM subscriptions s JOIN plans p ON p.plan_id = s.plan_id WHERE s.state = 'active' AND (s.seats > 40 OR p.tier = 'enterprise')"
+    },
+    {
+     "id": "seat_revenue",
+     "question": "Monthly fees of active subscriptions, charged per seat",
+     "sql": "SELECT SUM(s.seats * p.monthly_fee) FROM subscriptions s JOIN plans p ON p.plan_id = s.plan_id WHERE s.state = 'active'"
+    },
+    {
+     "id": "cancelled_or_late",
+     "question": "",
+     "sql": "SELECT COUNT(*) FROM subscriptions WHERE state = 'cancelled' OR state = 'past_due'"
+    }
+   ]
+  }
+ }
+}
