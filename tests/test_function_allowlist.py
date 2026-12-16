@@ -98,7 +98,7 @@ def test_a_schema_cannot_borrow_the_name_of_a_built_in_function():
 
 @pytest.mark.parametrize(("dialect", "name"), [
     ("postgres", "query_to_xml"), ("postgres", "pg_read_file"), ("postgres", "current_setting"), ("postgres", "ts_stat"),
-    ("postgres", "crosstab"), ("mysql", "load_file"), ("mysql", "get_lock"), ("duckdb", "getenv"), ("sqlite", "load_extension"),
+    ("postgres", "crosstab"), ("mysql", "load_file"), ("mysql", "get_lock"), ("duckdb", "getenv"), ("sqlite", "load_extension"), ("duckdb", "st_read"),
 ])
 def test_the_setting_never_opens_a_dangerous_function(monkeypatch, dialect, name):
     monkeypatch.setenv("AUTO_ONTOLOGY_ALLOWED_FUNCTIONS", f"{name},public.{name}")

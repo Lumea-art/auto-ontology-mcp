@@ -420,6 +420,23 @@ You can also give the model a URL and let it call `add_datasource`. Any SQLAlche
 
 From a clone, `uv sync --extra postgres` (or `mysql`, `duckdb`, `oracle`, `all`) installs the same drivers. For optional local hybrid semantic search (`fastembed` + `sqlite-vec`, no API key needed), install `--extra semantic` (or `uvx --with fastembed --with sqlite-vec ...`).
 
+### No database? Connect files
+
+Point `add` (or `add_datasource`) at a CSV, TSV, JSON, JSONL or XLSX file, or at a folder of them:
+
+```bash
+auto-ontology-mcp add sales ~/Documents/sales           # one table per file, one per Excel sheet
+auto-ontology-mcp scan sales                            # read the files again after they change
+```
+
+The files are read into a private SQLite copy under `~/.auto-ontology-mcp/files` and never written. From there on they behave like a database: join inference, `validate_sql` and `run_sql` all work, and `run_sql` warns when a file is newer than its copy.
+
+- **Values stay as written.** `00123`, 16-digit account numbers and dates stay text. A column is numeric only when every value in it is a number. An empty cell is `NULL`.
+- **Messy files are repaired in the open.** UTF-8 and CP949, comma, tab and semicolon, duplicate or empty headers, title rows and rows of uneven length are handled, and the result counts what was renamed, skipped or turned into `NULL`.
+- **Over HTTP, no file is readable** until the operator lists folders in `AUTO_ONTOLOGY_FILE_ROOTS`. See [file access rules](docs/operations.md#files-as-a-datasource).
+
+For Parquet, create a DuckDB file with a view over it and connect that.
+
 The test suite runs against SQLite, PostgreSQL 17 and DuckDB, and against Oracle when `AO_TEST_ORACLE_URL` is set. MySQL goes through the same SQLAlchemy and sqlglot code paths but has not been tested against a live server yet.
 
 ### Large schemas
@@ -587,11 +604,10 @@ Limits to know about:
 - Nothing watches your files or the vault. When a document changes, ask the assistant to read it again. Earlier versions of its original stay in the vault until you delete them.
 - It is a single-user store on your machine. Back it up by copying `~/.auto-ontology-mcp`.
 
-Large existing tables (bank exports, workout logs) load faster with [sqlite-utils](https://sqlite-utils.datasette.io/) into their own database, connected read-only next to the store:
+Large existing tables (bank exports, workout logs) need no import: connect the file itself, read-only next to the store:
 
 ```bash
-uvx sqlite-utils insert ~/kb/personal.db spending ~/Downloads/card-export.csv --csv
-uvx --from git+https://github.com/gogoymh/auto-ontology-mcp auto-ontology-mcp add personal "sqlite:///$HOME/kb/personal.db"
+uvx --from git+https://github.com/gogoymh/auto-ontology-mcp auto-ontology-mcp add spending ~/Downloads/card-export.csv
 ```
 
 ### From a chat app, with OpenClaw or Hermes Agent
@@ -679,11 +695,22 @@ Search is lexical by default: token overlap, trigram similarity and phrase match
 
 Not carried over from Auto Ontology: the web UI and REST API, users, groups and RBAC, zones (access scoping), tags and rules, PII detection by LLM or by table context (PII tags here come from column names that state personal data and from the patterns you give), JSONB path checks, pgvector embedding search (here only the optional local hybrid search above) and reranking, chart generation, KumoRFM predictions and Apache Ossie interchange (export and import use this project's own YAML format). Added here and not in Auto Ontology: write access over MCP, the personal knowledge store (Auto Ontology ingests databases, not documents), concept pages with typed relations, provenance on records, passages with full-text search, originals kept in Obsidian, the Obsidian export, and returning columns added to modeled tables to the model after a re-scan.
 
+### SQL that runs and is wrong
+
+A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` pairs wrong queries with right ones for the same question, proves on real rows that their results differ, and counts what `validate_sql` says about each:
+
+| Set | Wrong queries caught | Before | False alarms |
+| --- | :---: | :---: | :---: |
+| dev: the retail demo, used while writing the checks | 33 of 33 | 10 of 33 | 0 of 77 correct queries |
+| holdout: another schema, committed before the checks | 28 of 30 | 1 of 30 | 0 of 50 correct queries |
+
+The first run on the holdout caught 27 of 30; the 28th came from a general fix made after seeing that miss, so read 27 of 30 as the unbiased score. The two it misses are known limits: a date range that ends at midnight of its last day (`<= '2024-03-31'` on timestamps), and an inner join chained after a `LEFT JOIN`. Both sets were written by the project, so expect a lower score on your own SQL. CI fails when either score drops or a correct query gets flagged.
+
 ## Safety
 
 The server writes in exactly one place: `~/.auto-ontology-mcp/knowledge.sqlite`, through the knowledge tools, which build parameterized statements from validated input. `run_sql` cannot write there either. Connected databases are only ever read, enforced in three layers:
 
-1. **SQL guard.** One `SELECT`, `WITH` or set operation per call. DML, DDL, `PRAGMA`, `ATTACH`, `SELECT … INTO`, `FOR UPDATE` and functions that reach files, other servers or server state (`pg_read_file`, `dblink`, `LOAD_FILE`, `set_config`, `load_extension`, ...) are refused. Row sources are allow-listed against the scanned catalog, which also blocks `sqlite_master`, DuckDB's `FROM '/path/to/file'` and `OPENQUERY`. Oracle's one-row `DUAL` is the only extra source allowed. On Oracle the guard also refuses:
+1. **SQL guard.** One `SELECT`, `WITH` or set operation per call. DML, DDL, `PRAGMA`, `ATTACH`, `SELECT … INTO`, `FOR UPDATE` and functions that reach files, other servers or server state (`pg_read_file`, `dblink`, `LOAD_FILE`, `set_config`, `load_extension`, ...) are refused. A function the parser does not know runs only when it is on a per-dialect list of functions that just compute from their arguments, so `query_to_xml('select ...')` or an unknown user-defined function is refused; open your own with `AUTO_ONTOLOGY_ALLOWED_FUNCTIONS`. Row sources are allow-listed against the scanned catalog, which also blocks `sqlite_master`, DuckDB's `FROM '/path/to/file'` and `OPENQUERY`. Oracle's one-row `DUAL` is the only extra source allowed. On Oracle the guard also refuses:
    - calls into `DBMS_*`/`UTL_*` packages and system owners (`SYS`, `CTXSYS`, `XDB`, ...), even when qualified (`sys.dbms_xmlgen.getxml(...)`) or written without parentheses (`utl_inaddr.get_host_name`);
    - table aliases and CTE names spelled like those packages or owners (`FROM orders utl_x`), because such an alias could hide a package call;
    - the URI types (`HTTPURITYPE`, ...) and `BFILENAME`;
@@ -720,6 +747,8 @@ Over HTTP, a token is required to reach the server from anywhere but localhost: 
 | `AUTO_ONTOLOGY_VALUE_INDEX_MAX` | `200` | Values per text column kept in the local value index. Answerability matches a stored name against it instead of a LIKE sweep over the connected database |
 | `AUTO_ONTOLOGY_VALUE_INDEX_MAX_AGE_DAYS` | `7` | How old the catalog may be while that index is trusted. Past it the remote probe answers instead, because rows may have changed since the scan |
 | `AUTO_ONTOLOGY_ALLOW_DATASOURCE_TOOLS` | `1` | `0` hides `add_datasource` and `scan_datasource` from MCP |
+| `AUTO_ONTOLOGY_FILE_ROOTS` | unset | Folders whose files may become a datasource over HTTP, separated like `PATH` (`:`, or `;` on Windows). Unset: none. stdio and the CLI may read any file that is not hidden |
+| `AUTO_ONTOLOGY_ALLOWED_FUNCTIONS` | unset | User-defined SQL functions queries may call, comma-separated (`net_price,app.fx_rate`). Dangerous functions stay refused |
 | `AUTO_ONTOLOGY_TOOLSETS` | `all` | Tool groups to expose, comma-separated: `answer` (always on), `model`, `knowledge`, `share` |
 | `AUTO_ONTOLOGY_SEMANTIC` | `auto` | Optional local hybrid search (`fastembed` + `sqlite-vec`): `auto` enables when installed, `0` disables |
 | `AUTO_ONTOLOGY_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Local `fastembed` ONNX model used when the `semantic` extra is installed. `mpnet` picks the larger `paraphrase-multilingual-mpnet-base-v2` (see below) |
@@ -786,7 +815,8 @@ AO_TEST_ORACLE_URL="oracle+oracledb://ao:pw@127.0.0.1:1521/?service_name=FREEPDB
 | `wiki.py` | Obsidian vault export |
 | `demo.py`, `demo_knowledge.py` | The demo database and the demo documents |
 | `service.py` | Everything behind the tools |
-| `validation.py`, `sqlcheck.py`, `structure.py` | Read-only guard, column lineage, probe-based validation, checks on the parsed query |
+| `validation.py`, `sqlcheck.py`, `functions.py`, `structure.py`, `pitfalls.py` | Read-only guard and function allow-list, column lineage, probe-based validation, checks on the parsed query, SQL that runs and is wrong |
+| `files.py` | CSV, TSV, JSON, JSONL and XLSX files as a datasource |
 | `search.py`, `semantic.py`, `graph.py` | Lexical and optional hybrid semantic search (`fastembed` + `sqlite-vec`), join paths |
 | `guidance.py` | Rules handed to the model, adapted from Auto Ontology's prompts |
 | `backup.py`, `security.py`, `grounded.py`, `impact.py`, `trilogy.py` | Consistent backup/restore, RBAC & OS credential migration, bilingual grounded answers, change impact & selective revalidation, Ontology Trilogy adapter |

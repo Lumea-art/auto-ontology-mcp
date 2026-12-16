@@ -119,6 +119,14 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "connectby",
         "xpath_table",
         "external_query",
+        # Geometry functions that open files or read another table's statistics.
+        "st_read",
+        "st_read_meta",
+        "st_readosm",
+        "st_readshp",
+        "st_fromgdalraster",
+        "st_estimatedextent",
+        "st_findextent",
         # Server settings, other sessions, locks, sequences and transaction ids.
         "current_setting",
         "getenv",
