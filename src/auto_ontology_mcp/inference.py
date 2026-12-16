@@ -14,7 +14,7 @@ import difflib
 import logging
 import re
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Callable, Iterable, Sequence
@@ -111,6 +111,11 @@ _GENERIC_COLUMNS = frozenset(
     CREATED CREATED_AT CREATED_ON CREATED_BY CREATED_DATE CREATE_DATE UPDATED UPDATED_AT UPDATED_ON UPDATED_BY
     UPDATED_DATE UPDATE_DATE MODIFIED_AT MODIFIED_BY DELETED_AT VERSION""".split()
 )
+# Prefixes that say "another copy" by themselves. Between two of them, same columns are evidence enough;
+# between two business words (CUSTOMER_, PRODUCT_) the tables have to show what they hold.
+_COPY_PREFIX = re.compile(
+    r"V?\d+|OLD|NEW|LEGACY|PREV|PREVIOUS|CURRENT|STG|STAGING|RAW|DEV|QA|UAT|PRD|PROD|BAK|BKP|BACKUP|TMP|TEMP|ARCHIVE|MIG|COPY"
+)
 
 _FamilyEdgeSignature = frozenset[tuple[str, str]]
 
@@ -194,6 +199,12 @@ class TableFamilies:
             return False
         return t_base in self._bases_by_family.get((s_fam.schema_name, s_fam.prefix), set())
 
+    def names_family_of(self, column: str, target_table_id: str) -> bool:
+        """Whether *column* spells out the prefix of the target's family: ``product_type_id`` in
+        ``CUSTOMER_ORDERS`` means ``PRODUCT_TYPE``, whatever table of its own family looks the same."""
+        fam = self.family_of(target_table_id)
+        return fam is not None and fam.prefix in _family_tokens(column)
+
     def twins_of(self, table_id: str) -> list[tuple[str, str, str]]:
         """Other families' copies of *table_id*: ``[(prefix, other_table_id, other_table_name), ...]``."""
         hit = self._by_table.get(table_id)
@@ -230,11 +241,22 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(a | b) if a | b else 0.0
 
 
-def _shares_content(a: _FamilyTable, b: _FamilyTable) -> bool:
-    """Whether two same-named tables share a column that says what they hold, beyond the key, code,
-    name and audit columns of any lookup table."""
-    own = {f"{a.base}_{suffix}" for suffix in _GENERIC_COLUMNS}
-    return bool((a.columns & b.columns) - _GENERIC_COLUMNS - own)
+def _telling_twins(twins: list[str], p_tables: dict[str, _FamilyTable], q_tables: dict[str, _FamilyTable]) -> set[str]:
+    """The twins that share a column saying what they hold.
+
+    Not such a column: the key, code, name and audit columns of any lookup table, and one that more
+    than half of the twins have (``parent_id``, ``use_yn``, ``color``), which is the house style of a
+    set of lookup tables rather than the content of one.
+    """
+    if twins and all(_COPY_PREFIX.fullmatch(tables[twins[0]].prefix) for tables in (p_tables, q_tables)):
+        return set(twins)
+    shared = {
+        base: {_strip_family_prefix(c, base) for c in p_tables[base].columns & q_tables[base].columns} - _GENERIC_COLUMNS
+        for base in twins
+    }
+    spread = Counter(c for columns in shared.values() for c in columns)
+    house_style = {c for c, n in spread.items() if len(twins) > 2 and n * 2 > len(twins)}
+    return {base for base, columns in shared.items() if columns - house_style}
 
 
 def _confirm_family_pair(
@@ -252,7 +274,7 @@ def _confirm_family_pair(
         if _jaccard(a.columns, b.columns) >= bar:
             twins.append(base)
     twin_set = set(twins)
-    telling = {base for base in twins if _shares_content(p_tables[base], q_tables[base])}
+    telling = _telling_twins(twins, p_tables, q_tables)
     mirrored = sum(
         1 for sig in shared_signatures
         if all(base in twin_set for base, _ in sig) and any(base in telling for base, _ in sig)
@@ -728,7 +750,11 @@ def candidate_pairs(
                         continue
                     if is_own_pk and target.table["id"] == table["id"]:
                         continue
-                    if families and families.is_cross_family_copy(table["id"], target.table["id"]):
+                    if (
+                        families
+                        and families.is_cross_family_copy(table["id"], target.table["id"])
+                        and not families.names_family_of(col["name"], target.table["id"])
+                    ):
                         continue
                     if is_own_pk and (
                         (extends and target.table["id"] == extends[0])  # scored as an extension below

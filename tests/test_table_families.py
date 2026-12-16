@@ -300,6 +300,10 @@ def _lookup_spec(columns: list[str]):
 @pytest.mark.parametrize("columns", [
     ["id", "code", "name"],
     ["id", "code", "name", "description", "sort_order", "is_active", "created_at", "updated_at"],
+    # house columns no list of common names can foresee
+    ["id", "code", "name", "parent_id", "level"],
+    ["id", "code", "name", "use_yn", "reg_dt"],
+    ["id", "code", "name_en", "name_ko", "color", "tenant_id"],
 ])
 def test_lookup_tables_sharing_suffix_are_not_a_migration_family(columns):
     tables, cols, cids = _build_catalog(_lookup_spec(columns))
@@ -340,3 +344,28 @@ def test_query_context_does_not_warn_about_lookup_tables(settings, tmp_path):
             {"column": c["column"], "display_name": c["column"]} for c in svc.describe_table(table)["columns"] if not c["column"].endswith("_id")]}])
     context = svc.get_query_context(["Customer Type", "Product Type", "Customer Orders"])
     assert "famil" not in json.dumps(context).lower()
+
+
+def test_copies_under_business_prefixes_are_still_a_family():
+    content = {"ROOMS": ["id", "tenant_id", "capacity", "floor"], "BOOKINGS": ["id", "tenant_id", "room_id", "guest"],
+               "SITES": ["id", "tenant_id", "city", "address"]}
+    tables, cols, _ = _build_catalog([(f"{p}_{b}", "id", c, "") for p in ("SEOUL", "BUSAN") for b, c in content.items()])
+    assert {f.prefix for f in inference.detect_table_families(tables, cols).families} == {"SEOUL", "BUSAN"}
+
+
+def test_lookup_tables_alone_are_a_family_when_the_prefix_says_copy():
+    tables, cols, _ = _build_catalog(
+        [(f"{p}_{b}", "id", ["id", "code", "name"], "") for p in ("OLD", "NEW") for b in ("TYPE", "STATUS", "CATEGORY")])
+    assert {f.prefix for f in inference.detect_table_families(tables, cols).families} == {"OLD", "NEW"}
+
+
+def test_a_column_that_names_the_other_family_keeps_its_candidate():
+    content = {"ROOMS": ["id", "capacity"], "BOOKINGS": ["id", "room_id", "guest", "nights", "paid"], "SITES": ["id", "city"]}
+    spec = [(f"{p}_{b}", "id", c, "") for p in ("OLD", "NEW") for b, c in content.items()]
+    spec[1] = ("OLD_BOOKINGS", "id", ["id", "room_id", "guest", "nights", "paid", "new_rooms_id"], "")
+    tables, cols, _ = _build_catalog(spec)
+    assert inference.detect_table_families(tables, cols)
+    candidates, _ = inference.candidate_pairs(tables, cols, set())
+    pairs = {(c.source["table"]["name"], c.source["name"], c.target["table"]["name"]) for c in candidates}
+    assert ("OLD_BOOKINGS", "new_rooms_id", "NEW_ROOMS") in pairs
+    assert ("OLD_BOOKINGS", "room_id", "NEW_ROOMS") not in pairs
