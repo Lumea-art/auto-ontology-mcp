@@ -6,6 +6,7 @@ build on it live in :mod:`auto_ontology_mcp.validation`.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -17,6 +18,11 @@ from sqlglot.errors import ErrorLevel
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.schema import MappingSchema
+
+from . import functions
+from .config import allowed_functions
+
+logger = logging.getLogger(__name__)
 
 
 class SqlGuardError(ValueError):
@@ -107,6 +113,38 @@ _FORBIDDEN_FUNCTIONS = frozenset(
         "xdburitype",
         "uritype",
         "bfilename",
+        # PostgreSQL, BigQuery: run the SQL text they are given, past the table allow-list and the PII masking.
+        "ts_stat",
+        "crosstab",
+        "connectby",
+        "xpath_table",
+        "external_query",
+        # Geometry functions that open files or read another table's statistics.
+        "st_read",
+        "st_read_meta",
+        "st_readosm",
+        "st_readshp",
+        "st_fromgdalraster",
+        "st_estimatedextent",
+        "st_findextent",
+        # Server settings, other sessions, locks, sequences and transaction ids.
+        "current_setting",
+        "getenv",
+        "pg_notify",
+        "currval",
+        "lastval",
+        "next_value_for",
+        "pg_sequence_last_value",
+        "pg_export_snapshot",
+        "setseed",
+        "get_lock",
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
+        "master_pos_wait",
+        "source_pos_wait",
+        "wait_for_executed_gtid_set",
     }
 )
 
@@ -122,6 +160,8 @@ _FORBIDDEN_PREFIXES = (
     "pg_read", "pg_write", "pg_file", "pg_ls", "pg_stat_file", "pg_terminate", "pg_cancel", "pg_reload",
     "pg_rotate", "pg_advisory", "pg_sleep", "pg_logical", "pg_replication", "pg_create", "pg_drop",
     "pg_switch", "pg_promote", "pg_backup", "pg_start", "pg_stop", "lo_", "dblink", "load_file", "utl_",
+    "query_to_xml", "cursor_to_xml", "table_to_xml", "schema_to_xml", "database_to_xml",
+    "pg_try_advisory", "txid_", "pg_current_", "pg_stat_",
     "dbms_", "xp_", "sp_", "openquery", "openrowset", "opendatasource", "read_", "system", "shell",
 )
 _FORBIDDEN_SUFFIXES = ("_scan", "_attach")
@@ -198,6 +238,42 @@ def _package_column(column: exp.Column, tables: set[str]) -> str | None:
         if name not in tables and _oracle_package_name(name):
             return name
     return None
+
+
+def _check_call(node: exp.Func, dialect: str | None) -> None:
+    """Refuse a function on the deny-list, and one nobody vouches for (see :mod:`.functions`)."""
+    unknown = isinstance(node, exp.Anonymous)
+    name = (node.name if unknown else node.sql_name()).lower()
+    qualifiers = [*_qualifier_segments(node), *name.split(".")[:-1]]
+    if _forbidden_function(name):
+        _refuse_call(name, dialect, f"Function {name}() is not allowed.")
+    for part in qualifiers:
+        if _forbidden_qualifier(part, dialect) or _forbidden_function(part):
+            _refuse_call(name, dialect, f"Calls into {part}.* are not allowed.")
+    if not unknown:
+        return
+    bare = name.rsplit(".", 1)[-1].strip('"`[]')
+    if functions.is_safe(bare, dialect) and functions.is_builtin_namespace(qualifiers, dialect):
+        return
+    full = ".".join([*qualifiers, bare])
+    if not {bare, full} & allowed_functions():
+        _refuse_call(
+            full, dialect,
+            f"Function {full}() is not on the list of functions known to only read. If it is safe, the "
+            f"server's operator can open it with AUTO_ONTOLOGY_ALLOWED_FUNCTIONS={full}.",
+        )
+
+
+def _refuse_call(name: str, dialect: str | None, message: str) -> None:
+    logger.info("sql guard refused function %s (%s)", name[:80], dialect or "generic")
+    raise SqlGuardError(message)
+
+
+def _is_server_variable(node: exp.Expression) -> bool:
+    """``@@datadir``, and ``@a := 1``, which sets a variable for the rest of the session."""
+    if isinstance(node, exp.SessionParameter):
+        return True
+    return isinstance(node, (exp.Parameter, exp.PropertyEQ)) and isinstance(node.this, exp.Parameter)
 
 
 def _is_sequence_reference(node: exp.Expression) -> bool:
@@ -281,12 +357,10 @@ def guard_readonly(sql: str, dialect: str | None) -> exp.Expression:
         if isinstance(node, exp.Select) and node.args.get("into") is not None:
             raise SqlGuardError("SELECT … INTO creates a table and is not allowed.")
         if isinstance(node, exp.Func):
-            name = (node.sql_name() if not isinstance(node, exp.Anonymous) else str(node.this)).lower()
-            if _forbidden_function(name):
-                raise SqlGuardError(f"Function {name}() is not allowed.")
-            for part in [*_qualifier_segments(node), *name.split(".")[:-1]]:
-                if _forbidden_qualifier(part, dialect) or _forbidden_function(part):
-                    raise SqlGuardError(f"Calls into {part}.* are not allowed.")
+            _check_call(node, dialect)
+        if _is_server_variable(node):
+            logger.info("sql guard refused a server variable (%s)", dialect or "generic")
+            raise SqlGuardError(f"Server and session variables are not allowed: {node.sql(dialect=dialect)[:60]}.")
         if dialect == "oracle" and isinstance(node, exp.Column) and (part := _package_column(node, tables)):
             raise SqlGuardError(f"Calls into {part}.* are not allowed.")
         if dialect == "oracle" and _is_sequence_reference(node):  # elsewhere t.nextval is just a column

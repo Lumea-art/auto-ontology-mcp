@@ -319,7 +319,8 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
                 Field(
                     description="SQLAlchemy URL, e.g. sqlite:////abs/path/file.db, "
                     "postgresql+psycopg://user:pass@host:5432/db, mysql+pymysql://user:pass@host/db, duckdb:///file.duckdb, "
-                    "oracle+oracledb://user:pass@host:1521/?service_name=ORCLPDB1."
+                    "oracle+oracledb://user:pass@host:1521/?service_name=ORCLPDB1. Or the absolute path of a CSV, TSV, JSON, "
+                    "JSONL or XLSX file, or of a folder of them."
                 ),
             ],
             description: Annotated[str | None, Field(description="Brief business summary of what this database holds.")] = None,
@@ -328,7 +329,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             tables: Annotated[list[str] | None, Field(description=TABLES_ARG + " Saved with the datasource for later scans.")] = None,
             pii_columns: Annotated[list[str] | None, Field(description=PII_ARG)] = None,
         ) -> dict[str, Any]:
-            """Register a relational database by SQLAlchemy URL, verify read-only connectivity, and optionally scan its schema. Use only when the user supplies a URL; never invent credentials, and use scan_datasource instead to re-read an already registered database. Connections are strictly read-only and never modify the target database. Reusing an existing name updates its URL and saved filter while preserving modeled Terms; fails with the connection or driver error if unreachable."""
+            """Register a relational database by SQLAlchemy URL, or data files by path (each file or sheet becomes a table of a private copy), verify read-only connectivity, and optionally scan its schema. Use only when the user supplies a URL or path; never invent credentials, and use scan_datasource instead to re-read an already registered database. Connections are strictly read-only and never modify the target database. Reusing an existing name updates its URL and saved filter while preserving modeled Terms; fails with the connection or driver error if unreachable."""
             return svc.add_datasource(name, url, description, schemas, scan, tables, pii_columns)
 
         @tool(WRITE_DB, title="Scan database schema and profiles")
@@ -339,7 +340,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             tables: Annotated[list[str] | None, Field(description=TABLES_ARG + " Applies to this scan only.")] = None,
             pii_columns: Annotated[list[str] | None, Field(description=PII_ARG)] = None,
         ) -> dict[str, Any]:
-            """Re-read a registered database's tables, columns, declared keys, column profiles (samples, uniqueness, formats, small value sets), and name-inferred joins verified by value containment. Use after schema changes or to refresh stale profiles; use add_datasource for new databases and get_modeling_worklist to inspect unmodeled tables afterwards. Connects read-only to the database, preserves existing Terms, reviewed relationships, and SQL attributes, refreshes unreviewed inferred joins, and returns counts of newly discovered tables and columns."""
+            """Re-read a registered database's (or changed data files') tables, columns, declared keys, column profiles (samples, uniqueness, formats, small value sets), and name-inferred joins verified by value containment. Use after schema changes or to refresh stale profiles; use add_datasource for new databases and get_modeling_worklist to inspect unmodeled tables afterwards. Connects read-only to the database, preserves existing Terms, reviewed relationships, and SQL attributes, refreshes unreviewed inferred joins, and returns counts of newly discovered tables and columns."""
             return svc.scan_datasource(datasource, schemas, profile, tables, pii_columns)
 
     # ------------------------------------------------------------- modeling

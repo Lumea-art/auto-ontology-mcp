@@ -1,0 +1,27 @@
+{
+ "description": "Functions, variables and file sources a read-only guard must refuse. Measured at 033ba87, where 20 of the 22 passed the SQL guard.",
+ "refused": [
+  ["postgres", "SELECT query_to_xml('select * from pg_shadow', true, true, '')"],
+  ["postgres", "SELECT database_to_xml(true, true, '')"],
+  ["postgres", "SELECT table_to_xml('pg_authid', true, true, '')"],
+  ["postgres", "SELECT schema_to_xml('public', true, true, '')"],
+  ["postgres", "SELECT cursor_to_xml('c', 1, true, true, '')"],
+  ["postgres", "SELECT current_setting('data_directory')"],
+  ["postgres", "SELECT pg_notify('a', 'b')"],
+  ["postgres", "SELECT currval('s')"],
+  ["postgres", "SELECT lastval()"],
+  ["postgres", "SELECT pg_try_advisory_lock(1)"],
+  ["postgres", "SELECT txid_current()"],
+  ["postgres", "SELECT pg_stat_reset()"],
+  ["postgres", "SELECT pg_current_logfile()"],
+  ["mysql", "SELECT GET_LOCK('a', 10)"],
+  ["mysql", "SELECT RELEASE_ALL_LOCKS()"],
+  ["mysql", "SELECT LOAD_FILE('/etc/passwd')"],
+  ["mysql", "SELECT @a:=1"],
+  ["mysql", "SELECT MASTER_POS_WAIT('a', 1)"],
+  ["mysql", "SELECT @@datadir"],
+  ["duckdb", "SELECT getenv('HOME')"],
+  ["duckdb", "SELECT * FROM '/etc/passwd'"],
+  ["duckdb", "SELECT current_setting('home_directory')"]
+ ]
+}

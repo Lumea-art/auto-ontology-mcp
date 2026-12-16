@@ -201,3 +201,26 @@ def test_a_negative_filter_on_a_never_profiled_column_is_silent(shop):
         con.execute("UPDATE catalog_column SET null_fraction = NULL WHERE name = 'cancel_reason'")
     result = _check(svc, "SELECT COUNT(*) FROM orders WHERE cancel_reason <> 'late'")
     assert not [w for w in result["warnings"] if NULLISH.search(w)]
+
+
+# ------------------------------------------------- counterexamples of AOM-199 (issue #200)
+def test_parenthesized_not_in_subquery_returns_no_rows_and_must_error(shop):
+    svc, db = shop
+    sql = "SELECT name FROM employees WHERE NOT (id IN (SELECT manager_id FROM employees))"
+    assert _rows(db, sql) == []
+    (error,) = [e for e in _check(svc, sql)["errors"] if NULLISH.search(e)]
+    assert "NOT EXISTS" in error
+
+
+def test_not_in_subquery_with_negated_and_still_returns_null_and_must_error(shop):
+    svc, db = shop
+    sql = "SELECT name FROM employees WHERE id NOT IN (SELECT manager_id FROM employees WHERE NOT (manager_id = 1 AND name = 'Vp'))"
+    assert _rows(db, sql) == []
+    assert [e for e in _check(svc, sql)["errors"] if NULLISH.search(e)]
+
+
+def test_negative_filter_not_silenced_by_is_null_in_select_list(shop):
+    svc, _ = shop
+    sql = "SELECT id, cancel_reason IS NULL AS open FROM orders WHERE cancel_reason <> 'late'"
+    (warning,) = [w for w in _check(svc, sql)["warnings"] if NULLISH.search(w)]
+    assert "73% of orders.cancel_reason is NULL" in warning

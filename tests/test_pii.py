@@ -589,7 +589,9 @@ def test_query_log_masks_through_lineage(settings, people_db, sql):
     assert CANARY.encode() not in store_bytes(settings)
 
 
-def test_query_log_masks_failed_queries(settings, people_db):
+def test_query_log_masks_failed_queries(settings, people_db, monkeypatch):
+    # Past the guard, so the database itself is what fails.
+    monkeypatch.setenv("AUTO_ONTOLOGY_ALLOWED_FUNCTIONS", "no_such_function")
     svc = people(settings, people_db)
     for sql in (
         f"SELECT id FROM users WHERE email = '{EMAIL}' AND no_such_function(id) = 1",

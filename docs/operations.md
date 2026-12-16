@@ -52,6 +52,34 @@ Role tool sets (`security.ROLE_TOOLS`): `viewer` gets the read-only tools, `anal
 - `redact`: replaces PII-tagged column values with `[REDACTED]`.
 - `block`: refuses queries whose output projection includes any PII-tagged column.
 
+## SQL Function Allow-List (`AUTO_ONTOLOGY_ALLOWED_FUNCTIONS`)
+
+A query may call:
+
+1. functions the SQL parser knows (`SUM`, `DATE_TRUNC`, ...), unless they are on the deny-list;
+2. other built-in functions on the dialect's list in `functions.py`: text, date, math, JSON, array, window, statistics and full-text functions that compute from their arguments alone;
+3. functions you open by name: `AUTO_ONTOLOGY_ALLOWED_FUNCTIONS=net_price,app.fx_rate`. A bare name is allowed in any schema, a qualified one only there.
+
+Everything else is refused, and the message names the setting. The deny-list always wins: functions that run SQL text (`query_to_xml`, `crosstab`, `ts_stat`), read files or settings (`pg_read_file`, `LOAD_FILE`, `current_setting`, `getenv`), take locks or move sequences cannot be opened. Server and session variables (`@@datadir`, `@a := 1`) are refused too. A function in a schema of your own is treated as yours even when it shares a built-in name (`app.lower(x)`).
+
+Open only functions that read: the guard cannot see what a user-defined function does. Refused names are logged at `INFO`.
+
+## Files as a Datasource
+
+`add_datasource` and `auto-ontology-mcp add` take a path or a `file://` URL of a CSV, TSV, JSON (an array of objects), JSONL or XLSX file, or of a folder. Subfolders are not read.
+
+| Rule | Detail |
+| --- | --- |
+| Who may read what | stdio and the CLI run as you and may read any file that is not hidden. Over HTTP only folders in `AUTO_ONTOLOGY_FILE_ROOTS` are readable, for adding and for re-scanning; the default is none |
+| Links | Resolved to the real path before any check, so a link out of an allowed folder is refused |
+| Hidden files | Never read, nor anything inside a hidden folder, unless that folder is itself listed in `AUTO_ONTOLOGY_FILE_ROOTS`. Hidden Excel sheets are skipped and reported |
+| Network paths | `\\host\share` and `file://host/...` are refused before they are opened |
+| Limits | 500 MB per file (100 MB for `.json` and `.xlsx`), 5,000,000 rows and 1,000 columns per table, 200 tables, 500 MB unpacked per workbook. XML document types and entities are refused |
+| The copy | `~/.auto-ontology-mcp/files/<id>.sqlite`, readable only by you. It is built aside and swapped in when complete, so a failed conversion keeps the last good one. `auto-ontology-mcp remove` deletes it. Backups leave it out: run `scan` after a restore |
+| Logs | Paths, table names and counts. Never values |
+
+`AUTO_ONTOLOGY_ALLOW_DATASOURCE_TOOLS` and the access policy apply to files as to databases. Personal-data tagging works on file columns too, but the copy holds the values, as the source does.
+
 ## Source Authority & Ontology Rules
 
 - Ingestor-submitted `authority` is stored as `claimed_authority`.

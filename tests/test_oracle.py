@@ -162,8 +162,11 @@ def test_package_like_aliases_are_fine_elsewhere():
         ("postgres", "SELECT xdb.helper(1) FROM orders"),
     ],
 )
-def test_oracle_owner_list_applies_to_oracle_only(dialect, sql):
-    """Review of #14: sys.* is a harmless helper schema on MySQL and SQL Server."""
+def test_oracle_owner_list_applies_to_oracle_only(dialect, sql, monkeypatch):
+    """Review of #14: sys.* is a harmless helper schema on MySQL and SQL Server.
+
+    Functions in a schema need the operator's permission; on Oracle these owners stay closed even with it."""
+    monkeypatch.setenv("AUTO_ONTOLOGY_ALLOWED_FUNCTIONS", "format_bytes,fn_varbintohexstr,helper")
     guard_sources(guard_readonly(sql, dialect), [("", "orders")])
     with pytest.raises(SqlGuardError, match="Calls into"):
         guard_readonly(sql, "oracle")

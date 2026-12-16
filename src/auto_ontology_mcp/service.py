@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 from sqlglot import exp
 
-from . import __version__, guidance, structure
+from . import __version__, files, guidance, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -99,6 +99,16 @@ def _shared_parent_note(shared: dict[str, Any]) -> str:
     )
 
 
+def _in_http_request() -> bool:
+    """Whether an HTTP client made this call, also when something other than ``serve`` started the transport."""
+    from fastmcp.server.dependencies import get_http_request
+
+    try:
+        return get_http_request() is not None
+    except RuntimeError:
+        return False
+
+
 def _tags_by_name(ds: dict[str, Any]) -> bool:
     """Whether column names alone tag PII. Not in the knowledge store: its values were saved to be
     found again, and search and fetch return them anyway. Patterns still tag its columns."""
@@ -127,6 +137,8 @@ class OntologyService:
         self.settings = settings
         self.session_id = new_id("sess")
         self.principal: str | None = getattr(settings, "user", None)
+        self.serves_http = False
+        """Set once the HTTP transport starts: files then come only from the folders the operator listed."""
         self.store = Store(settings.store_path)
         self.credentials = CredentialStore(
             backend=getattr(settings, "credential_backend", "file"),
@@ -141,6 +153,7 @@ class OntologyService:
             settings.query_timeout_s,
             oracle_client_lib=settings.oracle_client_lib,
             url_resolver=lambda u: resolve_url(u, self.credentials),
+            copies=files.FileCopies(settings.home / "files"),
         )
         self.scanner = Scanner(
             self.store, self.connections, settings.profile_sample_rows,
@@ -510,6 +523,21 @@ class OntologyService:
         }
 
     # ============================================================== datasources
+    def _file_access(self) -> files.FileAccess:
+        """What this caller may read: over HTTP, only the folders the operator listed."""
+        return files.FileAccess(roots=tuple(self.settings.file_roots), restricted=self.serves_http or _in_http_request())
+
+    def _convert_files(self, ds_id: str, url: str) -> dict[str, Any]:
+        """Read the files behind *url* into the datasource's SQLite copy."""
+        source = files.source_path(url)
+        assert source is not None and self.connections.copies is not None
+        return self.connections.copies.build(ds_id, source, self._file_access(), before_swap=lambda: self.connections.forget(ds_id))
+
+    def datasource_url(self, url: str) -> str:
+        """*url* as the store keeps it: a file path becomes a ``file://`` URL."""
+        path = files.source_path(url)
+        return self._file_access().resolve(path).as_uri() if path is not None else normalize_url(url)
+
     def add_datasource(
         self, name: str, url: str, description: str | None = None, schemas: list[str] | None = None, scan: bool = True,
         tables: list[str] | None = None, pii_columns: list[str] | None = None,
@@ -523,7 +551,9 @@ class OntologyService:
         if not name or len(name) > 64 or "/" in name or "\\" in name or "\0" in name or name in (".", ".."):
             raise OntologyError("Give the datasource a short name (1-64 characters, no path separators).")
         try:
-            url = normalize_url(url)
+            url = self.datasource_url(url)
+        except OntologyError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise OntologyError(f"Not a valid SQLAlchemy URL: {short_error(exc)}") from exc
         existing = self.store.datasource_by_name(name)
@@ -539,6 +569,7 @@ class OntologyService:
             "pii_columns": _merged_patterns((existing or {}).get("pii_columns"), pii_columns),
             "created_at": existing["created_at"] if existing else now(),
         }
+        converted = self._convert_files(ds["id"], url) if files.is_file_url(url) else None
         self.connections.forget(ds["id"])
         try:
             engine = self.connections.engine(ds)
@@ -561,8 +592,12 @@ class OntologyService:
             self.store.insert("datasource", ds)
         self.store.log("datasource", ds["id"], "upsert", {"name": name, "url": mask_url(url)})
         result: dict[str, Any] = {"datasource": name, "dialect": ds["dialect"], "url": mask_url(url), "connected": True}
+        if converted:
+            result["files"] = converted
+        else:
+            self.connections.copies.remove(ds["id"])  # of an earlier file source under this name
         if scan:
-            result["scan"] = self.scan_datasource(name)
+            result["scan"] = self._scan(self._authorize_ds("scan_datasource", name))
         else:
             result["next_step"] = "Call scan_datasource to read the schema."
         return result
@@ -586,6 +621,11 @@ class OntologyService:
             self.store.update("datasource", ds["id"], {"pii_columns": merged})
             self.store.log("datasource", ds["id"], "pii_columns", {"patterns": merged})
             ds = {**ds, "pii_columns": merged}
+        converted = self._convert_files(ds["id"], ds["url"]) if files.is_file_url(ds["url"]) else None
+        summary = self._scan(ds, schemas, profile, tables)
+        return {**summary, "files": converted} if converted else summary
+
+    def _scan(self, ds: dict[str, Any], schemas: list[str] | None = None, profile: bool = True, tables: list[str] | None = None) -> dict[str, Any]:
         table_filter, filter_source = self._table_filter(ds, tables)
         summary = self.scanner.scan(
             ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds)
@@ -2737,6 +2777,9 @@ class OntologyService:
             },
         )
         warnings = list(static["errors"]) + list(static["warnings"]) + disputed_warnings
+        stale = self.connections.copies.stale(ds["id"], ds["url"])
+        if stale:
+            warnings.append(stale)
         is_empty = not result.rows
         is_empty_agg = (
             not is_empty

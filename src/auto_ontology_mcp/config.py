@@ -53,6 +53,13 @@ def split_patterns(value: str | Iterable[str] | None) -> list[str]:
     return [p.strip() for p in items if p.strip()]
 
 
+def allowed_functions() -> frozenset[str]:
+    """Functions the operator opens for queries (AUTO_ONTOLOGY_ALLOWED_FUNCTIONS, comma-separated):
+    ``my_func`` in any schema, or ``app.my_func`` in one. Read per query by the SQL guard, which every
+    entry point shares; names on its deny-list stay refused."""
+    return frozenset(p.lower() for p in split_patterns(os.environ.get("AUTO_ONTOLOGY_ALLOWED_FUNCTIONS")))
+
+
 def _patterns(raw: str | None) -> tuple[str, ...]:
     return tuple(split_patterns(raw))
 
@@ -160,6 +167,11 @@ class Settings:
     tool_preset: str | None = None
     """Named tool preset (AUTO_ONTOLOGY_TOOL_PRESET): readonly, answer, analyst, modeler, knowledge, admin, or all."""
 
+    file_roots: tuple[Path, ...] = ()
+    """Folders whose files can become a datasource over the HTTP transport (AUTO_ONTOLOGY_FILE_ROOTS,
+    separated like PATH: ``:``, or ``;`` on Windows). Empty: none. stdio and the command line run as the
+    user and may read any file that is not hidden."""
+
     @classmethod
     def from_env(cls) -> "Settings":
         home = Path(os.environ.get("AUTO_ONTOLOGY_HOME", "~/.auto-ontology-mcp")).expanduser()
@@ -194,5 +206,8 @@ class Settings:
             user=os.environ.get("AUTO_ONTOLOGY_USER") or None,
             access_policy_path=Path(policy_path).expanduser() if policy_path else None,
             credential_backend=(os.environ.get("AUTO_ONTOLOGY_CREDENTIAL_BACKEND") or "file").strip().lower(),
+            file_roots=tuple(
+                Path(p.strip()).expanduser() for p in (os.environ.get("AUTO_ONTOLOGY_FILE_ROOTS") or "").split(os.pathsep) if p.strip()
+            ),
             tool_preset=(os.environ.get("AUTO_ONTOLOGY_TOOL_PRESET") or "").strip().lower() or None,
         )

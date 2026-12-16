@@ -522,10 +522,13 @@ def _own_columns(node: exp.Expression, select: exp.Select) -> list[exp.Column]:
 
 
 def _guarded(select: exp.Select, scope: Scope) -> set[PhysicalColumn]:
-    """Columns this SELECT already tests with IS NULL or IS NOT NULL."""
+    """Columns this SELECT's WHERE, ON or HAVING tests with IS NULL or IS NOT NULL. A test in the
+    SELECT list only labels the rows that are left."""
     out: set[PhysicalColumn] = set()
     for node in select.find_all(exp.Is):
         if node.find_ancestor(exp.Select) is select and isinstance(node.this, exp.Column):
+            if node.find_ancestor(exp.Where, exp.Having, exp.Join) is None:
+                continue
             if (phys := _trace(scope, node.this)) is not None:
                 out.add(phys)
     return out
@@ -544,6 +547,8 @@ def _subquery_rejects_nulls(select: exp.Select, scope: Scope, phys: PhysicalColu
             continue
         if conjunct.find(*_NULL_TOLERANT) is not None or isinstance(inner, exp.Or):
             continue
+        if negated and isinstance(inner, exp.And):
+            continue  # NOT (x = 1 AND y = 2) is true for a NULL x wherever y differs
         if any(_trace(scope, c) == phys for c in _own_columns(conjunct, select)):
             return True
     return False
@@ -586,9 +591,12 @@ def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) ->
         for node in list(select.find_all(exp.In)):
             if node.find_ancestor(exp.Select) is not select:
                 continue
-            if not (isinstance(node.parent, exp.Not) or node.args.get("negate")):
+            outer = node.parent
+            while isinstance(outer, exp.Paren):
+                outer = outer.parent
+            if not (isinstance(outer, exp.Not) or node.args.get("negate")):
                 continue
-            whole = node.parent if isinstance(node.parent, exp.Not) else node
+            whole = outer if isinstance(outer, exp.Not) else node
             if whole.find_ancestor(exp.Where, exp.Having, exp.Join) is None:
                 continue  # NOT IN in a SELECT list yields NULL for a row, it drops none
             outcome = "this query returns no rows" if _where_conjunct(whole) is select else "this condition is never true"
@@ -663,8 +671,8 @@ def null_semantics(tree: exp.Expression, dialect: str | None, lookup: Lookup) ->
             if isinstance(inner, exp.NEQ):
                 operand = next((side for side in (inner.left, inner.right) if isinstance(side, exp.Column)), None)
                 other = inner.right if operand is inner.left else inner.left
-                if operand is None or isinstance(other, exp.Column) or other.find(exp.Column) is not None:
-                    continue
+                if operand is None or isinstance(other, (exp.Column, exp.Null)) or other.find(exp.Column) is not None:
+                    continue  # x <> NULL is an error of its own (pitfalls.null_comparison)
             elif negated and isinstance(inner, exp.In) and not inner.args.get("query"):
                 operand = inner.this
                 if any(isinstance(e, exp.Null) for e in inner.expressions):
@@ -953,12 +961,14 @@ _RELATIVE = re.compile(
     r"(?:days?|weeks?|months?|quarters?|years?)\b"
     r"|\b(?:this|current)\s+(?:week|month|quarter|year)\b|\byesterday\b|\btoday\b"
     r"|\byear[- ]to[- ]date\b|\bytd\b|\bmonth[- ]to[- ]date\b"
-    r"|최근\s*\d*\s*(?:일|주|개월|달|분기|년|해)|지난\s*\d*\s*(?:일|주|개월|달|분기|년|해)"
+    # "최근 주문" is a recent order, not a recent week.
+    r"|최근\s*\d*\s*(?:일|주(?!문|소)|개월|달|분기|년|해)|지난\s*\d*\s*(?:일|주(?!문|소)|개월|달|분기|년|해)"
     r"|올해|금년|작년|지난해|전년|이번\s*(?:주|달|분기)|이달|어제|오늘|금일",
     re.IGNORECASE,
 )
 _ORDER = re.compile(
-    r"\b(?:sort(?:ed)?|order(?:ed)?|rank(?:ed)?|list(?:ed)?)\s+(?:them\s+|it\s+)?by\b"
+    # "customers who ordered by phone" names a channel, not a sort order.
+    r"(?<!\bwho )(?<!\bthat )\b(?:sort(?:ed)?|order(?:ed)?|rank(?:ed)?|list(?:ed)?)\s+(?:them\s+|it\s+)?by\b"
     r"|\bin\s+(?:descending|ascending|alphabetical|chronological|reverse)\s+order\b"
     r"|\bfrom\s+(?:highest|lowest|largest|smallest|most|least|newest|oldest)\s+to\b"
     r"|정렬|내림차순|오름차순|순으로|순서대로",

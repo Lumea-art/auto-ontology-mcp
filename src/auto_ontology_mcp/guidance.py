@@ -43,7 +43,13 @@ reviewed joins are kept, and get_modeling_worklist returns new tables and modele
 gained columns (send their current_terms back with the new columns placed). \
 After a document revision, schema change or metric edit: analyze_impact names the golden \
 queries, reports and example queries it touches, then revalidate_impacted with the same \
-arguments re-runs only those. register_report adds a recurring report to that tracking.
+arguments re-runs only those. register_report adds a recurring report to that tracking. \
+No database, only files? add_datasource also takes the path of a CSV, TSV, JSON, JSONL or XLSX file or a \
+folder of them; tell the user what its result lists as changed or skipped, and call scan_datasource when \
+run_sql warns that the files changed. \
+Before a large batch of changes, save_golden_query a few questions whose answers must hold, then \
+stage_changes(action="begin"), make the changes and stage_changes(action="finish"): it commits when the \
+golden queries pass and restores both stores when they do not.
 
 """
 _KNOWLEDGE = """\
@@ -69,7 +75,11 @@ search with relations and records. Cite sources (get_source, or join _source_id 
 give the [[link]] to the original. When an answer is worth keeping, file it back: append it to a \
 concept's body or save_example_query. export_wiki writes the store as Obsidian pages next to the \
 originals. audit_rules lists records that break an entity's rules; verify_source_authority is \
-for an admin reviewer, not for whoever ingested the source.
+for an admin reviewer, not for whoever ingested the source. \
+When sources may disagree, add_records(on_conflict="flag") keeps both values instead of overwriting; \
+list_conflicts shows them and resolve_conflict settles them, by source priority or as the user decides. \
+When run_sql warns of disputed records, say so in the answer, or pass authorized=true to count only \
+approved facts.
 
 """
 _SHARE = """\
