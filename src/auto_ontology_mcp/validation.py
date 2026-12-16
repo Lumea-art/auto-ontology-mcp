@@ -19,7 +19,7 @@ from typing import Any, Callable
 import sqlglot
 from sqlglot import exp
 
-from . import structure
+from . import pitfalls, structure
 from .naming import compact
 from .sqlcheck import Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources
 
@@ -225,6 +225,12 @@ class Validator:
             warnings += structure.missing_aggregation(
                 analysis.tree, self.dialect, {(one[1].casefold(), many[1].casefold()) for one, many in fanned}
             )
+            found = pitfalls.check(pitfalls.Query(
+                analysis.tree, self.dialect, self._col, question or "",
+                probe=self._probe if probe else None, hint=self._join_hint,
+            ))
+            errors += found[0]
+            warnings += found[1]
         if probe:
             self._check_string_literals(analysis, warnings)
         if probe or scale:
