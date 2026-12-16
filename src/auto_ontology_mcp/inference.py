@@ -101,6 +101,16 @@ _MIN_TWIN_JACCARD = 0.8
 _MIN_EDGE_TWIN_JACCARD = 0.5
 _MIN_PAIR_EVIDENCE = 3
 _HISTORY_TOKENS = frozenset({"HIST", "HISTORY"})
+# Columns any code table has, whatever it lists. CUSTOMER_TYPE and PRODUCT_TYPE, both (id, code, name),
+# are two lookups of one design, not two copies of one table, so a pair that shares only these does
+# not show a migration.
+_GENERIC_COLUMNS = frozenset(
+    """ID KEY UUID CODE NAME LABEL TITLE VALUE DESCRIPTION DESC DESCR NOTE NOTES COMMENT COMMENTS ABBREVIATION
+    SHORT_NAME LONG_NAME DISPLAY_NAME SORT SORT_ORDER DISPLAY_ORDER ORDINAL POSITION SEQ STATUS STATE TYPE
+    ACTIVE IS_ACTIVE ENABLED IS_ENABLED IS_DEFAULT DELETED IS_DELETED VALID_FROM VALID_TO
+    CREATED CREATED_AT CREATED_ON CREATED_BY CREATED_DATE CREATE_DATE UPDATED UPDATED_AT UPDATED_ON UPDATED_BY
+    UPDATED_DATE UPDATE_DATE MODIFIED_AT MODIFIED_BY DELETED_AT VERSION""".split()
+)
 
 _FamilyEdgeSignature = frozenset[tuple[str, str]]
 
@@ -220,6 +230,13 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
     return len(a & b) / len(a | b) if a | b else 0.0
 
 
+def _shares_content(a: _FamilyTable, b: _FamilyTable) -> bool:
+    """Whether two same-named tables share a column that says what they hold, beyond the key, code,
+    name and audit columns of any lookup table."""
+    own = {f"{a.base}_{suffix}" for suffix in _GENERIC_COLUMNS}
+    return bool((a.columns & b.columns) - _GENERIC_COLUMNS - own)
+
+
 def _confirm_family_pair(
     p_tables: dict[str, _FamilyTable],
     q_tables: dict[str, _FamilyTable],
@@ -235,8 +252,14 @@ def _confirm_family_pair(
         if _jaccard(a.columns, b.columns) >= bar:
             twins.append(base)
     twin_set = set(twins)
-    mirrored = sum(1 for sig in shared_signatures if all(base in twin_set for base, _ in sig))
-    if len(twins) + mirrored < _MIN_PAIR_EVIDENCE:
+    telling = {base for base in twins if _shares_content(p_tables[base], q_tables[base])}
+    mirrored = sum(
+        1 for sig in shared_signatures
+        if all(base in twin_set for base, _ in sig) and any(base in telling for base, _ in sig)
+    )
+    if len(telling) + mirrored < _MIN_PAIR_EVIDENCE:
+        if len(twins) + mirrored >= _MIN_PAIR_EVIDENCE:
+            logger.info("table families: %d same-named table pair(s) share only lookup columns, not a family", len(twins))
         return None, 0
     return twins, mirrored
 

@@ -109,10 +109,9 @@ def test_aggregate_over_nothing_probes_where_literals_on_null_sum(svc):
 
 
 def test_aggregate_over_nothing_no_warning_when_each_filter_matches_alone(svc):
-    # Both filters exist individually in orders.status, so neither is a misspelled literal.
-    ran = svc.run_sql(
-        "SELECT COUNT(*) AS n FROM orders WHERE status = 'Delivered' AND status = 'Shipped'"
-    )
+    # Both filters match orders on their own, so neither is a misspelled literal; no order meets both.
+    order_id = svc.run_sql("SELECT MIN(order_id) FROM orders WHERE status = 'Shipped'")["rows"][0][0]
+    ran = svc.run_sql(f"SELECT COUNT(*) AS n FROM orders WHERE status = 'Delivered' AND order_id = {order_id}")
     assert ran["rows"] == [[0]]
     assert ran["warnings"] == []
 
@@ -181,9 +180,8 @@ def test_empty_result_probes_expression_wrapped_filter_with_alias(svc):
 
 
 def test_empty_result_reports_each_filter_matches_alone_for_zero_row_select(svc):
-    ran = svc.run_sql(
-        "SELECT order_id FROM orders WHERE status = 'Delivered' AND status = 'Shipped'"
-    )
+    order_id = svc.run_sql("SELECT MIN(order_id) FROM orders WHERE status = 'Shipped'")["rows"][0][0]
+    ran = svc.run_sql(f"SELECT order_id FROM orders WHERE status = 'Delivered' AND order_id = {order_id}")
     assert ran["row_count"] == 0
     assert any(
         "Each filter matches rows on its own" in w and "filters or joins meet" in w

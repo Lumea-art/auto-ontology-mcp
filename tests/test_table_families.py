@@ -12,6 +12,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from auto_ontology_mcp import inference
 from auto_ontology_mcp.service import OntologyService
 
@@ -287,3 +289,54 @@ def test_upstream_state_records_term_families_and_reviewed_head():
     assert "service.py" in entry["local"]
     assert len(entry["synced"]) == 40
     assert state["reviewed"] == "6a0383a894dc8816cbee7257a012219eda811214"
+
+
+# -------------------------------------------------- lookup tables are no migration copies (#214)
+def _lookup_spec(columns: list[str]):
+    lookups = [(f"{p}_{b}", "id", columns, "") for p in ("CUSTOMER", "PRODUCT") for b in ("TYPE", "STATUS", "CATEGORY")]
+    return [*lookups, ("CUSTOMER_ORDERS", "id", ["id", "customer_type_id", "product_type_id", "amount"], "")]
+
+
+@pytest.mark.parametrize("columns", [
+    ["id", "code", "name"],
+    ["id", "code", "name", "description", "sort_order", "is_active", "created_at", "updated_at"],
+])
+def test_lookup_tables_sharing_suffix_are_not_a_migration_family(columns):
+    tables, cols, cids = _build_catalog(_lookup_spec(columns))
+    declared = {(cids[("CUSTOMER_ORDERS", "customer_type_id")], cids[("CUSTOMER_TYPE", "id")])}
+    assert not inference.detect_table_families(tables, cols, declared)
+    candidates, _ = inference.candidate_pairs(tables, cols, declared)
+    pairs = {(c.source["table"]["name"], c.source["name"], c.target["table"]["name"]) for c in candidates}
+    assert ("CUSTOMER_ORDERS", "product_type_id", "PRODUCT_TYPE") in pairs
+
+
+def test_lookup_tables_join_a_family_that_other_tables_confirm():
+    shared = {"ROOMS": ["id", "name", "capacity"], "BOOKINGS": ["id", "room_id", "guest"], "SITES": ["id", "city"],
+              "TYPE": ["id", "code", "name"]}
+    tables, cols, _ = _build_catalog([(f"{p}_{b}", "id", c, "") for p in ("OLD", "NEW") for b, c in shared.items()])
+    families = inference.detect_table_families(tables, cols)
+    assert families.are_twins("tbl__OLD_TYPE", "tbl__NEW_TYPE")
+
+
+def test_query_context_does_not_warn_about_lookup_tables(settings, tmp_path):
+    db = tmp_path / "lookups.sqlite"
+    con = sqlite3.connect(db)
+    for prefix in ("CUSTOMER", "PRODUCT"):
+        for i, base in enumerate(("TYPE", "STATUS", "CATEGORY")):
+            con.execute(f"CREATE TABLE {prefix}_{base} (id INTEGER PRIMARY KEY, code TEXT, name TEXT)")
+            con.executemany(f"INSERT INTO {prefix}_{base} VALUES (?, ?, ?)",
+                            [(n, f"{prefix[0]}{i}{n}", f"{prefix} {base} {n}") for n in range(1, 6)])
+    con.execute("CREATE TABLE CUSTOMER_ORDERS (id INTEGER PRIMARY KEY, customer_type_id INTEGER REFERENCES CUSTOMER_TYPE(id), "
+                "product_type_id INTEGER, amount REAL)")
+    con.executemany("INSERT INTO CUSTOMER_ORDERS VALUES (?, ?, ?, ?)", [(n, n % 5 + 1, n % 5 + 1, n * 1.5) for n in range(1, 60)])
+    con.commit()
+    con.close()
+    svc = OntologyService(settings)
+    svc.add_datasource("lookups", f"sqlite:///{db}")
+    found = {(r["source"], r["target"]) for r in svc.list_relationships("lookups", status="all")["relationships"]}
+    assert ("CUSTOMER_ORDERS.product_type_id", "PRODUCT_TYPE.id") in found
+    for table in ("CUSTOMER_TYPE", "PRODUCT_TYPE", "CUSTOMER_ORDERS"):
+        svc.save_table_terms(table, [{"name": table.title().replace("_", " "), "description": "x", "columns": [
+            {"column": c["column"], "display_name": c["column"]} for c in svc.describe_table(table)["columns"] if not c["column"].endswith("_id")]}])
+    context = svc.get_query_context(["Customer Type", "Product Type", "Customer Orders"])
+    assert "famil" not in json.dumps(context).lower()
